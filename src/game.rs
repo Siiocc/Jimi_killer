@@ -228,7 +228,21 @@ impl Game {
             }
         }
     }
-    pub fn no_damage(&self, on: bool) { self.set_flag_bit(0x189, 3, on); }
+    /// God mode = no hitbox (Hexinton CT "No Hitbox" + "Disable Hitbox Flag"): attacks pass through
+    /// the player (no hit, no stagger, no status buildup). NoDamage / NoDead flags stay on as a
+    /// backstop for non-hitbox damage (fall, night-tide fire walls).
+    pub fn no_damage(&self, on: bool) {
+        self.set_flag_bit(0x189, 3, on); // NoDamage
+        self.set_flag_bit(0x189, 2, on); // NoDead
+        let Some(pl) = self.player() else { return };
+        if let Some(v) = self.p.r::<u8>(pl + 0x550) {
+            let nv = if on { v | 0x08 } else { v & !0x08 }; // Disable Hitbox flag
+            if nv != v { self.p.w(pl + 0x550, nv); }
+        }
+        if let Some(ctrl) = self.p.ptr(pl + 0x60) {
+            if self.p.r::<u8>(ctrl + 0xF8) != Some(on as u8) { self.p.w(ctrl + 0xF8, on as u8); }
+        }
+    }
 
     /// Native engine NoGoodsConsumption flag on PlayerIns + 0x551 bit 7 (0x80).
     /// Covers consumables, throwables, buffs, flasks, and Wending Grace without mutating param tables.

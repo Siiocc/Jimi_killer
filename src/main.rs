@@ -264,7 +264,7 @@ fn worker(sh: Arc<Mutex<Shared>>) {
         let mut s = sh.lock().unwrap();
         let kn = |idx: usize| input::vk_name(vks[idx]);
         if hk[HK_LOCK_HP] { s.lock_hp = !s.lock_hp; let v = s.lock_hp; s.dirty = true; sound::play(v); s.log(format!("[{}] 锁血 {}", kn(HK_LOCK_HP), onoff(v))); }
-        if hk[HK_GOD] { s.god = !s.god; let v = s.god; s.dirty = true; sound::play(v); s.log(format!("[{}] 无敌 {}", kn(HK_GOD), onoff(v))); }
+        if hk[HK_GOD] { s.god = !s.god; let v = s.god; s.dirty = true; sound::play(v); s.log(format!("[{}] 无敌（无 Hitbox） {}", kn(HK_GOD), onoff(v))); }
         if hk[HK_IMMUNE] { s.immune = !s.immune; let v = s.immune; s.dirty = true; sound::play(v); s.log(format!("[{}] 免疫异常 {}", kn(HK_IMMUNE), onoff(v))); }
         if hk[HK_LOCK_FP] { s.lock_fp = !s.lock_fp; let v = s.lock_fp; s.dirty = true; sound::play(v); s.log(format!("[{}] 锁蓝 {}", kn(HK_LOCK_FP), onoff(v))); }
         if hk[HK_LOCK_ST] { s.lock_st = !s.lock_st; let v = s.lock_st; s.dirty = true; sound::play(v); s.log(format!("[{}] 锁绿 {}", kn(HK_LOCK_ST), onoff(v))); }
@@ -977,7 +977,7 @@ impl App {
             toggle_hk(ui, &mut s.lock_hp, "锁血", "血量一直满", hks[HK_LOCK_HP], HK_LOCK_HP, &mut self.binding_hotkey);
             toggle_hk(ui, &mut s.lock_fp, "锁蓝", "专注值（FP）一直满", hks[HK_LOCK_FP], HK_LOCK_FP, &mut self.binding_hotkey);
             toggle_hk(ui, &mut s.lock_st, "锁绿", "精力（耐力）一直满", hks[HK_LOCK_ST], HK_LOCK_ST, &mut self.binding_hotkey);
-            toggle_hk(ui, &mut s.god, "无敌", "不受伤害", hks[HK_GOD], HK_GOD, &mut self.binding_hotkey);
+            toggle_hk(ui, &mut s.god, "无敌（无 Hitbox）", "取消受击判定：攻击直接穿过身体，不掉血、不硬直、不积异常（开着时自动格挡不会触发）", hks[HK_GOD], HK_GOD, &mut self.binding_hotkey);
             toggle_hk(ui, &mut s.inf_skill, "无限大招 / 技艺", "大招槽始终满、技艺零冷却（含多段充能）", hks[HK_INF_SKILL], HK_INF_SKILL, &mut self.binding_hotkey);
             toggle_hk(ui, &mut s.auto_revive, "倒地三秒复活", "单人/联机致命伤均进入倒地状态，3 秒后自动满血复活", hks[HK_REVIVE], HK_REVIVE, &mut self.binding_hotkey);
             toggle_hk(ui, &mut s.inf_goods, "无限道具", "圣杯瓶、投掷物、增益道具、复活护符等使用不消耗", hks[HK_INF_GOODS], HK_INF_GOODS, &mut self.binding_hotkey);
