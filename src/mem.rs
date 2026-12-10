@@ -57,6 +57,8 @@ extern "system" {
     fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE;
     fn ReadProcessMemory(h: HANDLE, addr: *const c_void, buf: *mut c_void, size: usize, read: *mut usize) -> BOOL;
     fn WriteProcessMemory(h: HANDLE, addr: *mut c_void, buf: *const c_void, size: usize, written: *mut usize) -> BOOL;
+    fn VirtualProtectEx(h: HANDLE, addr: *mut c_void, size: usize, new_prot: u32, old_prot: *mut u32) -> BOOL;
+    fn FlushInstructionCache(h: HANDLE, addr: *const c_void, size: usize) -> BOOL;
     fn VirtualQueryEx(h: HANDLE, addr: *const c_void, buf: *mut MEMORY_BASIC_INFORMATION, len: usize) -> usize;
     fn VirtualAllocEx(h: HANDLE, addr: *mut c_void, size: usize, ty: u32, prot: u32) -> *mut c_void;
     fn VirtualFreeEx(h: HANDLE, addr: *mut c_void, size: usize, ty: u32) -> BOOL;
@@ -182,6 +184,24 @@ impl Process {
     pub fn w<T: Copy>(&self, addr: usize, v: T) -> bool {
         let bytes = unsafe { std::slice::from_raw_parts(&v as *const T as *const u8, std::mem::size_of::<T>()) };
         self.write_bytes(addr, bytes)
+    }
+    pub fn flush_icache(&self, addr: usize, len: usize) {
+        if addr >= 0x10000 && len > 0 {
+            unsafe { FlushInstructionCache(self.h, addr as _, len); }
+        }
+    }
+    /// Temporarily mark executable code RWX, write patch bytes, restore protection, and flush icache.
+    pub fn patch_code(&self, addr: usize, data: &[u8]) -> bool {
+        if addr < 0x10000 || data.is_empty() { return false; }
+        let mut old = 0u32;
+        let prot_ok = unsafe { VirtualProtectEx(self.h, addr as _, data.len(), 0x40, &mut old) != 0 };
+        let ok = self.write_bytes(addr, data);
+        if prot_ok {
+            let mut tmp = 0u32;
+            unsafe { VirtualProtectEx(self.h, addr as _, data.len(), old, &mut tmp); }
+        }
+        if ok { self.flush_icache(addr, data.len()); }
+        ok
     }
     pub fn read_wstr(&self, addr: usize, max: usize) -> Option<String> {
         let b = self.read_bytes(addr, max * 2)?;

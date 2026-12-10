@@ -7,6 +7,15 @@ pub const EXE: &str = "nightreign.exe";
 const MAIN_PLAYER: usize = 0x174E8;
 const CHRSET_COUNT: usize = 0x16438;
 const CHRSET_ARRAY: usize = 0x16440;
+const DEFLECT_STATE_OFF: usize = 0x2000;
+const DEFLECT_CODE_OFF: usize = 0x2010;
+/// Canonical 14 bytes at CSChrDamageModule::CalcGuardAndDamage + 0x215 (RVA 0x43a095):
+///   mov rax, [rbp-0x30]; test byte ptr [rax+0x58], 0x20; je +0x124
+const ORIG_GUARD_CHECK_BYTES: [u8; 14] = [
+    0x48, 0x8B, 0x45, 0xD0,
+    0xF6, 0x40, 0x58, 0x20,
+    0x0F, 0x84, 0x24, 0x01, 0x00, 0x00,
+];
 
 #[derive(Default, Clone, Copy)]
 pub struct Bases {
@@ -25,15 +34,27 @@ pub struct Bases {
     pub soul: usize,
     pub murk: usize,
     pub sigil: usize,
+    pub guard_check: usize,
+    pub add_sp_effect: usize,
+    pub remove_sp_effect: usize,
+    pub event_flag: usize,
+    pub set_event_flag: usize,
+    pub game_flow_man: usize,
 }
 
 pub struct Game {
     pub p: Process,
     pub b: Bases,
     pub missing: Vec<&'static str>,
-    pub scratch: usize, // 0x3000 bytes RWX in the game: [0..0x800) code, 0x1000 item buf, 0x1400 relic buf
+    /// 0x3000 bytes RWX in the game:
+    /// [0..0x800) item/soul/relic stubs, 0x800 SpEffect stub, 0x1000 item buf, 0x1400 relic buf,
+    /// 0x2000 auto-deflect state, 0x2010 auto-deflect trampoline
+    pub scratch: usize,
     tls_set: usize,
     atk_backup: HashMap<&'static str, Vec<(usize, Vec<u8>, Vec<u8>)>>,
+    deflect_hooked: bool,
+    revive_added_102120: bool,
+    revive_armed: bool,
 }
 
 /// (name, pattern, add to match, Some((disp offset, instruction length)) for rip-relative globals)
@@ -53,6 +74,12 @@ pub const SIGS: &[(&str, &str, isize, Option<(usize, usize)>)] = &[
     ("AddRunes", "44 8d 04 17 33 d2 45 85 c0 79 05 44 8b c2 eb 0c b8 ff c9 9a 3b", -0x10, None),
     ("AddMurk", "3b c1 0f 4f c1 45 33 c9 85 c0 41 8b d1 0f 49 d0 41 89 92 d0 00 00 00", -0x13, None),
     ("AddSigil", "3b c1 0f 4f c1 45 33 c9 85 c0 41 8b d1 0f 49 d0 41 89 52 5c", -0x10, None),
+    ("GuardCheck", "F6 80 5C 02 00 00 01 0F 85 17 01 00 00 41 F6 86 60 01 00 00 01 0F 85 09 01 00 00", -0x0E, None),
+    ("AddSpEffect", "8B B9 E0 02 00 00 EB 05 BF FF FF FF FF 49 8B CE E8 ? ? ? ? 48 8B C8 45 33 C0 8B D7 E8 ? ? ? ? 49 8B CE", 0x1D, Some((1, 5))),
+    ("RemoveSpEffect", "48 83 EC 28 8B C2 48 8B 51 08 48 85 D2 74 0F 90 39 42 08 74 10 48 8B 52 38 48 85 D2 75 F2 32 C0", 0, None),
+    ("EventFlag", "48 8B 1D ? ? ? ? 49 8B F0 48 8B F9", 0, Some((3, 7))),
+    ("SetEventFlag", "48 89 5C 24 08 44 8B 49 1C 44", 0, None),
+    ("GameFlowMan", "48 8B 05 ? ? ? ? C6 80 F1 0A 00 00 01 C3", 0, Some((3, 7))),
 ];
 
 pub fn resolve(scan: impl Fn(&str) -> Option<usize>, read_i32: impl Fn(usize) -> Option<i32>) -> (Bases, Vec<&'static str>) {
@@ -69,7 +96,11 @@ pub fn resolve(scan: impl Fn(&str) -> Option<usize>, read_i32: impl Fn(usize) ->
             "SoloParamRepository" => &mut b.solo_param, "CSGaitem" => &mut b.cs_gaitem,
             "MapItemMan" => &mut b.map_item_man, "TlsDefaultCtx" => &mut b.tls_ctx, "TlsMainObj" => &mut b.tls_main_obj, "TlsIndex" => &mut b.tls_index,
             "ItemInject" => &mut b.item_inject, "Relic1" => &mut b.relic1, "Relic2" => &mut b.relic2,
-            "Relic3" => &mut b.relic3, "AddRunes" => &mut b.soul, "AddMurk" => &mut b.murk, _ => &mut b.sigil,
+            "Relic3" => &mut b.relic3, "AddRunes" => &mut b.soul, "AddMurk" => &mut b.murk,
+            "AddSigil" => &mut b.sigil, "GuardCheck" => &mut b.guard_check,
+            "AddSpEffect" => &mut b.add_sp_effect, "RemoveSpEffect" => &mut b.remove_sp_effect,
+            "EventFlag" => &mut b.event_flag, "SetEventFlag" => &mut b.set_event_flag,
+            _ => &mut b.game_flow_man,
         };
         *slot = v;
     }
@@ -91,6 +122,9 @@ impl Game {
             p, b, missing, scratch,
             tls_set: kernel_proc("kernel32.dll", "TlsSetValue"),
             atk_backup: HashMap::new(),
+            deflect_hooked: false,
+            revive_added_102120: false,
+            revive_armed: false,
         })
     }
 
@@ -130,6 +164,123 @@ impl Game {
     }
     pub fn no_damage(&self, on: bool) { self.set_flag_bit(0x189, 3, on); }
 
+    /// Native engine NoGoodsConsumption flag on PlayerIns + 0x551 bit 7 (0x80).
+    /// Covers consumables, throwables, buffs, flasks, and Wending Grace without mutating param tables.
+    pub fn no_goods_consume(&self, on: bool) {
+        if let Some(pl) = self.player() {
+            if let Some(v) = self.p.r::<u8>(pl + 0x551) {
+                let nv = if on { v | 0x80 } else { v & !0x80 };
+                if nv != v { self.p.w(pl + 0x551, nv); }
+            }
+        }
+    }
+
+    /// Infinite Ultimate Art & Character Skill (CSChrSkillModule at [modules + 0x148]):
+    /// keeps Ult gauge (+0x14 = +0x18), Skill cooldown (+0x28 = +0x2C), and Skill charges (+0x20 = +0x22) full.
+    pub fn inf_skill_tick(&self) {
+        let Some(pl) = self.player() else { return };
+        let Some(sm) = self.module(pl, 0x148) else { return };
+        if let (Some(uc), Some(um)) = (self.p.r::<f32>(sm + 0x14), self.p.r::<f32>(sm + 0x18)) {
+            if um > 0.0 && uc < um { self.p.w(sm + 0x14, um); }
+        }
+        if let (Some(sc), Some(smx)) = (self.p.r::<f32>(sm + 0x28), self.p.r::<f32>(sm + 0x2C)) {
+            if smx > 0.0 && sc < smx { self.p.w(sm + 0x28, smx); }
+        }
+        if let (Some(cc), Some(cm)) = (self.p.r::<u8>(sm + 0x20), self.p.r::<u8>(sm + 0x22)) {
+            if cm > 0 && cc < cm { self.p.w(sm + 0x20, cm); }
+        }
+    }
+
+    // ---------- SpEffect helpers & 3-second auto-revive ----------
+    fn tls_ctx_val(&self) -> usize {
+        self.p.ptr(self.b.tls_ctx)
+            .or_else(|| (self.b.tls_main_obj != 0).then_some(self.b.tls_main_obj + 0x98))
+            .unwrap_or(0)
+    }
+
+    /// Walk active SpecialEffect list ([player + 0x190] -> +0x08 head, next +0x38, id +0x08, flags +0x68).
+    pub fn has_sp_effect(&self, id: i32) -> bool {
+        let Some(pl) = self.player() else { return false };
+        let Some(se) = self.p.ptr(pl + 0x190) else { return false };
+        let mut node = self.p.ptr(se + 8).unwrap_or(0);
+        for _ in 0..256 {
+            if node < 0x10000 { break; }
+            let flags: u32 = self.p.r(node + 0x68).unwrap_or(0x8000_0000);
+            if (flags & 0x800C_0003) == 0 && self.p.r::<i32>(node + 8) == Some(id) {
+                return true;
+            }
+            node = self.p.ptr(node + 0x38).unwrap_or(0);
+        }
+        false
+    }
+
+    pub fn add_sp_effect(&self, id: i32) -> bool {
+        if self.b.add_sp_effect == 0 || self.b.tls_index == 0 { return false; }
+        let Some(pl) = self.player() else { return false };
+        let stub = self.scratch + 0x800;
+        let code = Asm::call_tls_rcx_edx(self.tls_set, self.b.tls_index, self.tls_ctx_val(), pl, id as u32, self.b.add_sp_effect);
+        if !self.p.write_bytes(stub, &code) { return false; }
+        self.p.flush_icache(stub, code.len());
+        self.p.run(stub, 0, 3000)
+    }
+
+    pub fn remove_sp_effect(&self, id: i32) -> bool {
+        if self.b.remove_sp_effect == 0 || self.b.tls_index == 0 { return false; }
+        let Some(pl) = self.player() else { return false };
+        let Some(se) = self.p.ptr(pl + 0x190) else { return false };
+        let stub = self.scratch + 0x800;
+        let code = Asm::call_tls_rcx_edx(self.tls_set, self.b.tls_index, self.tls_ctx_val(), se, id as u32, self.b.remove_sp_effect);
+        if !self.p.write_bytes(stub, &code) { return false; }
+        self.p.flush_icache(stub, code.len());
+        self.p.run(stub, 0, 3000)
+    }
+
+    /// Keep SpEffect 8970061 armed while alive so solo play enters NearDeath (倒地) instead of instant death;
+    /// once downed, hold NearDeath for 3s (with temporary 102120 if needed), then trigger W_NearDeathRevival.
+    pub fn arm_auto_revive(&mut self) {
+        if self.revive_added_102120 {
+            self.remove_sp_effect(102_120);
+            self.revive_added_102120 = false;
+        }
+        if !self.has_sp_effect(8_970_061) {
+            if self.add_sp_effect(8_970_061) {
+                self.revive_armed = true;
+            }
+        } else {
+            self.revive_armed = true;
+        }
+    }
+
+    pub fn on_downed_start(&mut self) {
+        if !self.has_sp_effect(102_120) {
+            if self.add_sp_effect(102_120) {
+                self.revive_added_102120 = true;
+            }
+        }
+        if self.has_sp_effect(8_970_061) { self.remove_sp_effect(8_970_061); }
+        if self.has_sp_effect(8_970_066) { self.remove_sp_effect(8_970_066); }
+    }
+
+    pub fn trigger_revive(&mut self) {
+        // 6999505: Solo Auto-Revive (golden burst VFX + 5s post-revive regen/aura 6999506)
+        // 705020:  Immortal March revive trigger (persistent until W_NearDeathRevival runs; auto-cleared on next down by 705021)
+        self.add_sp_effect(6_999_505);
+        self.add_sp_effect(705_020);
+        self.fill_hp();
+    }
+
+    pub fn disarm_auto_revive(&mut self) {
+        if self.revive_armed || self.has_sp_effect(8_970_061) {
+            self.remove_sp_effect(8_970_061);
+            self.remove_sp_effect(8_970_066);
+            self.revive_armed = false;
+        }
+        if self.revive_added_102120 {
+            self.remove_sp_effect(102_120);
+            self.revive_added_102120 = false;
+        }
+    }
+
     fn pgd(&self) -> Option<usize> { self.p.ptr(self.b.game_data_man).and_then(|g| self.p.ptr(g + 8)) }
     pub fn runes(&self) -> Option<i32> { self.p.r(self.pgd()? + 0x6C) }
     pub fn set_runes(&self, v: i32) -> bool { self.pgd().map_or(false, |g| self.p.w(g + 0x6C, v)) }
@@ -140,6 +291,58 @@ impl Game {
         let code = Asm::add_soul(pgd, amount, f);
         self.p.write_bytes(self.scratch, &code);
         if self.p.run(self.scratch, 0, 3000) { Ok(()) } else { Err("远程调用失败".into()) }
+    }
+
+    // ---------- expedition clear (EventFlag + MoveMapStep RequestGameClear) ----------
+    /// GameDataMan + 0xD8: 1 = Roundtable Hold, 2 = Expedition, 3 = Tutorial, 4 = Title.
+    pub fn game_mode(&self) -> Option<u8> {
+        let gdm = self.p.ptr(self.b.game_data_man)?;
+        self.p.r::<u8>(gdm + 0xD8)
+    }
+
+    pub fn set_event_flag(&self, flag_id: u32, on: bool) -> Result<(), String> {
+        if !self.has(&["EventFlag", "SetEventFlag"]) {
+            return Err("EventFlag / SetEventFlag 特征码缺失".into());
+        }
+        let ef = self.p.ptr(self.b.event_flag).ok_or("EventFlag 尚未初始化")?;
+        let stub = self.scratch + 0x900;
+        let code = Asm::call_rcx_edx_r8(ef, flag_id, on as u32, self.b.set_event_flag);
+        if !self.p.write_bytes(stub, &code) {
+            return Err("写入 EventFlag 调用代码失败".into());
+        }
+        self.p.flush_icache(stub, code.len());
+        if self.p.run(stub, 0, 3000) { Ok(()) } else { Err(format!("设置事件标志 {flag_id} 失败")) }
+    }
+
+    /// Trigger immediate expedition victory inside an active match (Day 1 / Day 2 / Day 3).
+    /// Sets Nightlord-defeated flag 7512 so common.emevd / phase queries register Day 3 Victory,
+    /// then sets ClearEventFlag 7000 and GameFlowMan+0xAF1 (RequestGameClear) so MoveMapStep
+    /// runs GameClearOrOver(isClear=true) -> OnGameClear() -> ResultDialog -> Roundtable Hold.
+    pub fn instant_clear(&self) -> Result<String, String> {
+        if !self.has(&["GameDataMan", "EventFlag", "SetEventFlag", "GameFlowMan"]) {
+            return Err("一键通关所需特征码缺失".into());
+        }
+        if self.player().is_none() {
+            return Err("还没进入地图（读不到角色指针）".into());
+        }
+        match self.game_mode() {
+            Some(2) => {}
+            Some(1) => return Err("当前在圆桌厅堂，请进入出击局内后再点「局内一键通关」".into()),
+            Some(m) => return Err(format!("当前不在出击局内（GameMode={m}），仅限出击局内使用")),
+            None => return Err("读不到当前游戏模式".into()),
+        }
+        let gf = self.p.ptr(self.b.game_flow_man).ok_or("读不到局内流程管理器")?;
+        self.fill_hp();
+        // 1. Mark Nightlord Defeated (7512) so unlock/remembrance scripts & victory phase register.
+        self.set_event_flag(7512, true)?;
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        // 2. Signal ClearEventFlag (7000) and GameFlowMan::RequestGameClear (+0xAF1 = 1).
+        let _ = self.set_event_flag(7000, true);
+        self.p.w(gf + 0xAF2, 0u8);
+        if !self.p.w(gf + 0xAF1, 1u8) {
+            return Err("写入通关请求标志失败".into());
+        }
+        Ok("已触发局内通关，正在进入胜利结算界面…".into())
     }
 
     // ---------- status immunity ----------
@@ -212,7 +415,64 @@ impl Game {
             for (addr, a, d) in bk { self.p.write_bytes(addr + 0x3E, &a); self.p.write_bytes(addr + 0x186, &d); }
         }
     }
+    // ---------- hitbox-triggered zero-key auto-deflect ----------
+    pub fn set_auto_deflect(&mut self, on: bool, deflect_unblockable: bool) -> Result<(), String> {
+        let state = self.scratch + DEFLECT_STATE_OFF;
+        if on {
+            if !self.has(&["GuardCheck", "AddSpEffect", "WorldChrMan"]) {
+                return Err("自动格挡所需特征码缺失（GuardCheck / AddSpEffect / WorldChrMan）".into());
+            }
+            if !self.deflect_hooked {
+                let code_addr = self.scratch + DEFLECT_CODE_OFF;
+                let init_state = [1u8, deflect_unblockable as u8, 0, 0, 0, 0, 0, 0];
+                if !self.p.write_bytes(state, &init_state) {
+                    return Err("写入自动格挡状态失败".into());
+                }
+                let tr = Asm::auto_deflect_trampoline(
+                    state,
+                    self.b.world_chr_man,
+                    MAIN_PLAYER as u32,
+                    self.b.add_sp_effect,
+                    self.b.guard_check,
+                );
+                if !self.p.write_bytes(code_addr, &tr) {
+                    return Err("写入自动格挡跳板代码失败".into());
+                }
+                self.p.flush_icache(code_addr, tr.len());
+                let jmp = Asm::jmp_abs_14(code_addr);
+                if !self.p.patch_code(self.b.guard_check, &jmp) {
+                    return Err("注入受击判定 Hook 失败".into());
+                }
+                self.deflect_hooked = true;
+            } else {
+                let flags = [1u8, deflect_unblockable as u8];
+                self.p.write_bytes(state, &flags);
+            }
+        } else {
+            let _ = self.p.write_bytes(state, &[0u8, 0u8]);
+            if self.deflect_hooked && self.b.guard_check != 0 {
+                if self.p.patch_code(self.b.guard_check, &ORIG_GUARD_CHECK_BYTES) {
+                    self.deflect_hooked = false;
+                } else {
+                    return Err("还原受击判定代码失败".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn deflect_hooked(&self) -> bool { self.deflect_hooked }
+    pub fn deflect_count(&self) -> u32 { self.p.r::<u32>(self.scratch + DEFLECT_STATE_OFF + 4).unwrap_or(0) }
+    pub fn reset_deflect_count(&self) { let _ = self.p.w(self.scratch + DEFLECT_STATE_OFF + 4, 0u32); }
+
     pub fn restore_all(&mut self) {
+        let was_hooked = self.deflect_hooked;
+        let _ = self.set_auto_deflect(false, false);
+        if was_hooked {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        self.disarm_auto_revive();
+        self.no_goods_consume(false);
         self.atk_restore("pc");
         self.atk_restore("npc");
         self.no_damage(false);
@@ -326,13 +586,17 @@ impl Game {
         if self.p.run(self.scratch + 0x400, 0, 5000) { Ok(format!("已注入遗物 {relic}")) } else { Err("远程调用超时/失败".into()) }
     }
 
-    // ---------- characters (for auto-deflect) ----------
+    // ---------- characters (diagnostic / tests) ----------
+    #[allow(dead_code)]
     pub fn chr_pos(&self, chr: usize) -> Option<[f32; 3]> {
         let ph = self.module(chr, 0x68)?;
         Some([self.p.r(ph + 0x70)?, self.p.r(ph + 0x74)?, self.p.r(ph + 0x78)?])
     }
+    #[allow(dead_code)]
     pub fn chr_anim(&self, chr: usize) -> Option<i32> { self.p.r(self.module(chr, 0x80)? + 0x98) }
+    #[allow(dead_code)]
     pub fn chr_hp(&self, chr: usize) -> Option<i32> { self.p.r(self.module(chr, 0)? + 0x140) }
+    #[allow(dead_code)]
     pub fn all_chrs(&self) -> Vec<usize> {
         let mut out = vec![];
         let Some(w) = self.p.ptr(self.b.world_chr_man) else { return out };
@@ -398,12 +662,14 @@ mod tests {
         println!("missing {missing:?}");
         let want = [(b.world_chr_man, 0x3c0f0a8), (b.game_data_man, 0x3c078d0), (b.solo_param, 0x3c28880), (b.cs_gaitem, 0x3c131c8),
             (b.map_item_man, 0x3c10b68), (b.tls_ctx, 0x4683528), (b.tls_main_obj, 0x3c1f880), (b.tls_index, 0x4683530), (b.item_inject, 0x57ca60),
-            (b.relic1, 0x69fed0), (b.relic2, 0x1f0160), (b.relic3, 0x8b9bc0), (b.soul, 0x2098c0), (b.murk, 0x209730), (b.sigil, 0x209970)];
+            (b.relic1, 0x69fed0), (b.relic2, 0x1f0160), (b.relic3, 0x8b9bc0), (b.soul, 0x2098c0), (b.murk, 0x209730), (b.sigil, 0x209970),
+            (b.guard_check, 0x43a095), (b.add_sp_effect, 0x3c7fd0), (b.remove_sp_effect, 0x504e80),
+            (b.event_flag, 0x3c115a8), (b.set_event_flag, 0x60d330), (b.game_flow_man, 0x3c13258)];
         for (got, exp) in want { assert_eq!(got, exp, "got {got:#x} want {exp:#x}"); }
         assert!(missing.is_empty());
     }
 
-    /// If nightreign.exe is currently running, verify live attach resolves all 14 signatures
+    /// If nightreign.exe is currently running, verify live attach resolves all 18 signatures
     /// and reads valid player / param / ChrSet data (read-only).
     #[test]
     fn live_attach_if_running() {
@@ -425,7 +691,37 @@ mod tests {
             (b.cs_gaitem - base, 0x3c131c8), (b.map_item_man - base, 0x3c10b68), (b.tls_ctx - base, 0x4683528),
             (b.tls_main_obj - base, 0x3c1f880), (b.tls_index - base, 0x4683530), (b.item_inject - base, 0x57ca60),
             (b.relic1 - base, 0x69fed0), (b.relic2 - base, 0x1f0160), (b.relic3 - base, 0x8b9bc0), (b.soul - base, 0x2098c0),
-            (b.murk - base, 0x209730), (b.sigil - base, 0x209970)];
+            (b.murk - base, 0x209730), (b.sigil - base, 0x209970), (b.guard_check - base, 0x43a095),
+            (b.add_sp_effect - base, 0x3c7fd0), (b.remove_sp_effect - base, 0x504e80),
+            (b.event_flag - base, 0x3c115a8), (b.set_event_flag - base, 0x60d330), (b.game_flow_man - base, 0x3c13258)];
         for (got, exp) in want { assert_eq!(got, exp, "live RVA got {got:#x} want {exp:#x}"); }
+    }
+
+    #[test]
+    #[ignore]
+    fn live_speffect_roundtrip() {
+        let Ok(g) = Game::attach() else { return };
+        for id in [705_020i32, 6_999_500, 8_970_061] {
+            let before = g.has_sp_effect(id);
+            let added = g.add_sp_effect(id);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let during = g.has_sp_effect(id);
+            // Also scan raw nodes ignoring flags
+            let mut raw_flags = None;
+            if let Some(pl) = g.player() {
+                if let Some(se) = g.p.ptr(pl + 0x190) {
+                    let mut node = g.p.ptr(se + 8).unwrap_or(0);
+                    for _ in 0..256 {
+                        if node < 0x10000 { break; }
+                        if g.p.r::<i32>(node + 8) == Some(id) { raw_flags = g.p.r::<u32>(node + 0x68); break; }
+                        node = g.p.ptr(node + 0x38).unwrap_or(0);
+                    }
+                }
+            }
+            let removed = g.remove_sp_effect(id);
+            let after = g.has_sp_effect(id);
+            println!("roundtrip {id}: before={before} added={added} during={during} raw_flags={raw_flags:?} removed={removed} after={after}");
+        }
+        g.p.free(g.scratch);
     }
 }

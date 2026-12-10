@@ -1,7 +1,8 @@
-//! Persistent trainer state (saved as Jimi_killer.json next to the exe, with %APPDATA% fallback).
-use crate::input::Key;
+//! Persistent trainer state & user preferences (saved as Jimi_killer.json next to the exe, with %APPDATA% fallback).
+//! Custom hotkeys and item favorites are ALWAYS persisted; cheat toggles & multipliers are restored only when `remember == true`.
+use crate::input::{DEFAULT_HOTKEYS, HOTKEY_COUNT, HOTKEY_KEYS};
 use crate::DeflectCfg;
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -12,6 +13,9 @@ pub struct SavedState {
     pub lock_st: bool,
     pub god: bool,
     pub immune: bool,
+    pub inf_skill: bool,
+    pub auto_revive: bool,
+    pub inf_goods: bool,
     pub deflect: bool,
     pub atk_mul: f32,
     pub def_mul: f32,
@@ -20,6 +24,8 @@ pub struct SavedState {
     pub runes_input: i32,
     pub add_amount: [i32; 3],
     pub dcfg: DeflectCfg,
+    pub hotkeys: [u16; HOTKEY_COUNT],
+    pub favorites: Vec<i64>,
 }
 
 impl Default for SavedState {
@@ -31,6 +37,9 @@ impl Default for SavedState {
             lock_st: false,
             god: false,
             immune: false,
+            inf_skill: false,
+            auto_revive: false,
+            inf_goods: false,
             deflect: false,
             atk_mul: 2.0,
             def_mul: 2.0,
@@ -39,37 +48,11 @@ impl Default for SavedState {
             runes_input: 999_999,
             add_amount: [100_000, 100_000, 100],
             dcfg: DeflectCfg {
-                range: 6.0,
-                anim_lo: 3000,
-                anim_hi: 3999,
-                hold_ms: 60,
-                gap_ms: 90,
-                tap_mode: true,
-                key: Key::MouseRight,
+                deflect_unblockable: false,
             },
+            hotkeys: DEFAULT_HOTKEYS,
+            favorites: vec![],
         }
-    }
-}
-
-fn key_to_str(k: Key) -> String {
-    match k {
-        Key::MouseRight => "MouseRight".into(),
-        Key::MouseLeft => "MouseLeft".into(),
-        Key::MouseMiddle => "MouseMiddle".into(),
-        Key::Mouse4 => "Mouse4".into(),
-        Key::Mouse5 => "Mouse5".into(),
-        Key::Vk(v) => format!("Vk:{v}"),
-    }
-}
-
-fn key_from_str(s: &str) -> Key {
-    match s {
-        "MouseRight" => Key::MouseRight,
-        "MouseLeft" => Key::MouseLeft,
-        "MouseMiddle" => Key::MouseMiddle,
-        "Mouse4" => Key::Mouse4,
-        "Mouse5" => Key::Mouse5,
-        _ => s.strip_prefix("Vk:").and_then(|v| v.parse::<u16>().ok()).map_or(Key::MouseRight, Key::Vk),
     }
 }
 
@@ -82,7 +65,24 @@ fn fallback_path() -> Option<PathBuf> {
 }
 
 impl SavedState {
+    /// Return a copy that keeps always-saved preferences (hotkeys & favorites) while resetting cheat toggles if `remember == false`.
+    pub fn for_persistence(&self) -> Self {
+        if self.remember {
+            self.clone()
+        } else {
+            Self {
+                hotkeys: self.hotkeys,
+                favorites: self.favorites.clone(),
+                ..Self::default()
+            }
+        }
+    }
+
     pub fn to_json(&self) -> String {
+        let mut hk_map = Map::new();
+        for i in 0..HOTKEY_COUNT {
+            hk_map.insert(HOTKEY_KEYS[i].to_string(), json!(self.hotkeys[i]));
+        }
         let v = json!({
             "remember": self.remember,
             "lock_hp": self.lock_hp,
@@ -90,6 +90,9 @@ impl SavedState {
             "lock_st": self.lock_st,
             "god": self.god,
             "immune": self.immune,
+            "inf_skill": self.inf_skill,
+            "auto_revive": self.auto_revive,
+            "inf_goods": self.inf_goods,
             "deflect": self.deflect,
             "atk_mul": self.atk_mul,
             "def_mul": self.def_mul,
@@ -98,14 +101,10 @@ impl SavedState {
             "runes_input": self.runes_input,
             "add_amount": self.add_amount,
             "dcfg": {
-                "range": self.dcfg.range,
-                "anim_lo": self.dcfg.anim_lo,
-                "anim_hi": self.dcfg.anim_hi,
-                "hold_ms": self.dcfg.hold_ms,
-                "gap_ms": self.dcfg.gap_ms,
-                "tap_mode": self.dcfg.tap_mode,
-                "key": key_to_str(self.dcfg.key),
-            }
+                "deflect_unblockable": self.dcfg.deflect_unblockable,
+            },
+            "hotkeys": hk_map,
+            "favorites": self.favorites,
         });
         serde_json::to_string_pretty(&v).unwrap_or_default()
     }
@@ -122,6 +121,9 @@ impl SavedState {
         st.lock_st = b("lock_st", false);
         st.god = b("god", false);
         st.immune = b("immune", false);
+        st.inf_skill = b("inf_skill", false);
+        st.auto_revive = b("auto_revive", false);
+        st.inf_goods = b("inf_goods", false);
         st.deflect = b("deflect", false);
         st.atk_mul = f("atk_mul", 2.0).clamp(0.1, 100.0);
         st.def_mul = f("def_mul", 2.0).clamp(0.1, 100.0);
@@ -136,15 +138,22 @@ impl SavedState {
             }
         }
         if let Some(dc) = v.get("dcfg") {
-            st.dcfg.range = dc.get("range").and_then(Value::as_f64).map_or(6.0, |x| (x as f32).clamp(1.0, 20.0));
-            st.dcfg.anim_lo = dc.get("anim_lo").and_then(Value::as_i64).map_or(3000, |x| (x as i32).clamp(0, 99999));
-            st.dcfg.anim_hi = dc.get("anim_hi").and_then(Value::as_i64).map_or(3999, |x| (x as i32).clamp(0, 99999));
-            st.dcfg.hold_ms = dc.get("hold_ms").and_then(Value::as_u64).map_or(60, |x| x.clamp(16, 500));
-            st.dcfg.gap_ms = dc.get("gap_ms").and_then(Value::as_u64).map_or(90, |x| x.clamp(16, 500));
-            st.dcfg.tap_mode = dc.get("tap_mode").and_then(Value::as_bool).unwrap_or(true);
-            if let Some(ks) = dc.get("key").and_then(Value::as_str) {
-                st.dcfg.key = key_from_str(ks);
+            st.dcfg.deflect_unblockable = dc.get("deflect_unblockable").and_then(Value::as_bool).unwrap_or(false);
+        }
+        if let Some(hk) = v.get("hotkeys").and_then(Value::as_object) {
+            for idx in 0..HOTKEY_COUNT {
+                if let Some(code) = hk.get(HOTKEY_KEYS[idx]).and_then(Value::as_u64) {
+                    if code <= 0xFF {
+                        st.hotkeys[idx] = code as u16;
+                    }
+                }
             }
+        }
+        if let Some(favs) = v.get("favorites").and_then(Value::as_array) {
+            let mut list: Vec<i64> = favs.iter().filter_map(Value::as_i64).collect();
+            list.sort_unstable();
+            list.dedup();
+            st.favorites = list;
         }
         Some(st)
     }
@@ -182,18 +191,45 @@ impl SavedState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::input::{HK_CLEAR, HK_LOCK_HP};
+
     #[test]
-    fn roundtrip() {
+    fn roundtrip_and_prefs() {
         let mut st = SavedState::default();
         st.remember = true;
         st.lock_hp = true;
         st.immune = true;
+        st.inf_skill = true;
+        st.auto_revive = true;
+        st.inf_goods = true;
         st.atk_mul = 3.5;
         st.atk_on = true;
-        st.dcfg.key = Key::Vk(0x51);
-        st.dcfg.range = 8.5;
+        st.dcfg.deflect_unblockable = true;
+        st.hotkeys[HK_LOCK_HP] = 0x61; // Num1
+        st.hotkeys[HK_CLEAR] = 0x7A;   // F11
+        st.favorites = vec![100_000, 400_002, 100_000];
         let json = st.to_json();
         let back = SavedState::from_json(&json).expect("parse");
-        assert_eq!(back, st);
+        let mut exp = st.clone();
+        exp.favorites = vec![100_000, 400_002];
+        assert_eq!(back, exp);
+
+        // When remember=false, for_persistence keeps hotkeys & favorites while resetting cheat toggles
+        st.remember = false;
+        let persisted = st.for_persistence();
+        assert!(!persisted.lock_hp);
+        assert_eq!(persisted.hotkeys[HK_LOCK_HP], 0x61);
+        assert_eq!(persisted.hotkeys[HK_CLEAR], 0x7A);
+        assert_eq!(persisted.favorites, st.favorites);
+    }
+
+    #[test]
+    fn legacy_json_compat() {
+        let legacy = r#"{"remember": true, "lock_hp": true, "atk_mul": 4.0}"#;
+        let st = SavedState::from_json(legacy).expect("legacy");
+        assert!(st.remember);
+        assert!(st.lock_hp);
+        assert_eq!(st.hotkeys, DEFAULT_HOTKEYS);
+        assert!(st.favorites.is_empty());
     }
 }
