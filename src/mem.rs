@@ -229,11 +229,63 @@ impl Process {
     /// Executable sections of the main module, read from the live process.
     /// Uses VirtualQueryEx to skip PAGE_GUARD / PAGE_NOACCESS pages (e.g. anti-tamper guard pages inside .text)
     /// without discarding the rest of the section.
-    pub fn exec_sections(&self) -> Vec<(usize, Vec<u8>)> {
+    /// Read `len` bytes at `start`, skipping uncommitted / guard pages (left zeroed).
+    fn read_committed(&self, start: usize, len: usize) -> (Vec<u8>, bool) {
         const MEM_COMMIT: u32 = 0x1000;
         const PAGE_NOACCESS: u32 = 0x01;
         const PAGE_GUARD: u32 = 0x100;
+        let end = start + len;
+        let mut buf = vec![0u8; len];
+        let mut any_read = false;
+        let mut addr = start;
+        while addr < end {
+            let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+            let r = unsafe {
+                VirtualQueryEx(self.h, addr as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>())
+            };
+            if r == 0 || mbi.RegionSize == 0 { break; }
+            let reg_end = mbi.BaseAddress.saturating_add(mbi.RegionSize).min(end);
+            if reg_end <= addr { break; }
+            if mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0 {
+                let off = addr - start;
+                let n = reg_end - addr;
+                for (k, chunk) in buf[off..off + n].chunks_mut(0x10_0000).enumerate() {
+                    if self.read_into(addr + k * 0x10_0000, chunk) { any_read = true; }
+                }
+            }
+            addr = reg_end;
+        }
+        (buf, any_read)
+    }
 
+    /// Read a PE section of the main module by name (e.g. ".rdata"). Returns (address, bytes).
+    pub fn section(&self, name: &str) -> Option<(usize, Vec<u8>)> {
+        let hdr = self.read_bytes(self.base, 0x1000)?;
+        let pe = u32::from_le_bytes(hdr[0x3c..0x40].try_into().ok()?) as usize;
+        let nsec = u16::from_le_bytes(hdr[pe + 6..pe + 8].try_into().ok()?) as usize;
+        let opt = u16::from_le_bytes(hdr[pe + 20..pe + 22].try_into().ok()?) as usize;
+        for i in 0..nsec {
+            let o = pe + 24 + opt + 40 * i;
+            if o + 40 > hdr.len() { break; }
+            let n = &hdr[o..o + 8];
+            let n = std::str::from_utf8(&n[..n.iter().position(|&c| c == 0).unwrap_or(8)]).unwrap_or("");
+            if n != name { continue; }
+            let vsz = u32::from_le_bytes(hdr[o + 8..o + 12].try_into().ok()?) as usize;
+            let va = u32::from_le_bytes(hdr[o + 12..o + 16].try_into().ok()?) as usize;
+            let (buf, ok) = self.read_committed(self.base + va, vsz);
+            return ok.then_some((self.base + va, buf));
+        }
+        None
+    }
+
+    /// Locate the MSVC vtable of `class` (e.g. "CSDebugChrCreator@CS") through RTTI.
+    pub fn rtti_vtable(&self, class: &str) -> Option<usize> {
+        let (db, dd) = self.section(".data")?;
+        let (rb, rd) = self.section(".rdata")?;
+        rtti_vtable_in(self.base, db, &dd, rb, &rd, class)
+    }
+
+    pub fn exec_sections(&self) -> Vec<(usize, Vec<u8>)> {
         let mut out = vec![];
         let Some(hdr) = self.read_bytes(self.base, 0x1000) else { return out };
         let pe = u32::from_le_bytes(hdr[0x3c..0x40].try_into().unwrap()) as usize;
@@ -248,29 +300,7 @@ impl Process {
             let ch = u32::from_le_bytes(hdr[o + 36..o + 40].try_into().unwrap());
             if ch & 0x2000_0000 == 0 || va > 0x0300_0000 || vsz == 0 { continue; } // only the main .text
             let sec_start = self.base + va;
-            let sec_end = sec_start + vsz;
-            let mut buf = vec![0u8; vsz];
-            let mut any_read = false;
-            let mut addr = sec_start;
-            while addr < sec_end {
-                let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
-                let r = unsafe {
-                    VirtualQueryEx(self.h, addr as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>())
-                };
-                if r == 0 || mbi.RegionSize == 0 { break; }
-                let reg_end = mbi.BaseAddress.saturating_add(mbi.RegionSize).min(sec_end);
-                if reg_end <= addr { break; }
-                if mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0 {
-                    let off = addr - sec_start;
-                    let len = reg_end - addr;
-                    for (k, chunk) in buf[off..off + len].chunks_mut(0x10_0000).enumerate() {
-                        if self.read_into(addr + k * 0x10_0000, chunk) {
-                            any_read = true;
-                        }
-                    }
-                }
-                addr = reg_end;
-            }
+            let (buf, any_read) = self.read_committed(sec_start, vsz);
             if any_read { out.push((sec_start, buf)); }
         }
         out
@@ -320,4 +350,24 @@ impl Pattern {
         }
         None
     }
+}
+
+/// RTTI lookup on raw section images: type descriptors live in .data, complete-object
+/// locators and vtables in .rdata. Returns the vtable address (first virtual function slot).
+pub fn rtti_vtable_in(image: usize, db: usize, dd: &[u8], rb: usize, rd: &[u8], class: &str) -> Option<usize> {
+    let needle = format!(".?AV{class}@");
+    let nb = needle.as_bytes();
+    let pos = (0..dd.len().saturating_sub(nb.len())).find(|&i| dd[i] == nb[0] && &dd[i..i + nb.len()] == nb)?;
+    let tdb = ((db + pos - 0x10 - image) as u32).to_le_bytes();
+    let mut i = 12;
+    while i + 4 <= rd.len() {
+        if rd[i..i + 4] == tdb && rd[i - 12..i - 8] == [1, 0, 0, 0] && rd[i - 8..i - 4] == [0, 0, 0, 0] {
+            let colb = ((rb + i - 12) as u64).to_le_bytes();
+            if let Some(v) = rd.chunks_exact(8).position(|c| c == colb) {
+                return Some(rb + v * 8 + 8);
+            }
+        }
+        i += 4;
+    }
+    None
 }

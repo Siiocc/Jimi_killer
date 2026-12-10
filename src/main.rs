@@ -8,13 +8,13 @@ mod sound;
 mod theme;
 
 use eframe::egui;
-use game::{Game, ItemReq, AUTO_SLOT};
+use game::{Ally, Game, ItemReq, AUTO_SLOT};
 use input::{
     CaptureEvent, KeyCapture, DEFAULT_HOTKEYS, HK_CLEAR, HK_DEFLECT, HK_FLY, HK_FLY_DOWN,
     HK_FLY_UP, HK_GOD, HK_IMMUNE, HK_INF_GOODS, HK_INF_SKILL, HK_LOCK_FP, HK_LOCK_HP,
     HK_LOCK_ST, HK_REVIVE, HK_TWIGGY, HOTKEY_COUNT, HOTKEY_NAMES,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -55,6 +55,22 @@ struct Lists {
     weapon_tiers: List,
     relic_effects: List,
     relic_debuffs: List,
+    bosses: Vec<Boss>,
+    npc_names: HashMap<i32, String>,
+}
+
+/// Summonable character: NpcParam row, think row, display name, group, base HP.
+pub struct Boss { npc: i32, think: i32, name: String, group: String, hp: i64 }
+const BOSS_GROUPS: [&str; 4] = ["黑夜之王", "深夜 BOSS", "野外 BOSS", "精英 / 敌人"];
+
+impl Lists {
+    /// Display name for an NpcParam id: exact boss-bar name, else first name of the same model.
+    fn npc_name(&self, npc: i32) -> String {
+        if let Some(n) = self.npc_names.get(&(npc / 10)) { return n.clone(); }
+        let m = npc / 10000;
+        (m * 1000..m * 1000 + 1000).find_map(|k| self.npc_names.get(&k).cloned())
+            .unwrap_or_else(|| if npc > 0 { format!("c{m:04}（{npc}）") } else { "未知角色".into() })
+    }
 }
 
 fn load_lists() -> Lists {
@@ -89,6 +105,13 @@ fn load_lists() -> Lists {
         weapon_effects: get("weapon_effects"), weapon_arts: get("weapon_arts"), magic_skills: get("magic_skills"),
         weapon_tiers: get("weapon_tiers"),
         relic_effects: get("relic_effects"), relic_debuffs: get("relic_debuffs"),
+        bosses: v["bosses"].as_array().unwrap().iter().map(|e| Boss {
+            npc: e[0].as_i64().unwrap() as i32, think: e[1].as_i64().unwrap() as i32,
+            name: e[2].as_str().unwrap().to_string(), group: e[3].as_str().unwrap().to_string(),
+            hp: e[4].as_i64().unwrap(),
+        }).collect(),
+        npc_names: v["npc_names"].as_array().unwrap().iter()
+            .map(|e| (e[0].as_i64().unwrap() as i32, e[1].as_str().unwrap().to_string())).collect(),
     }
 }
 
@@ -124,6 +147,12 @@ struct Shared {
     dinfo: DeflectInfo,
     hotkeys: [u16; HOTKEY_COUNT],
     hotkey_paused: bool,
+    allies: Vec<Ally>,
+    ally_god: bool,
+    ally_follow: bool,
+    follow_dist: f32,
+    pending_spawn: Option<(i32, String, Instant)>,
+    nearby: Vec<Near>,
     dirty: bool,
     log: Vec<String>,
 }
@@ -134,6 +163,79 @@ impl Shared {
         self.log.push(s);
         if self.log.len() > 200 { self.log.remove(0); }
     }
+}
+
+/// A nearby hostile character that can be recruited.
+#[derive(Clone)]
+struct Near { chr: usize, npc: i32, hp: i32, max_hp: i32, dist: f32 }
+
+fn dist(a: [f32; 3], b: [f32; 3]) -> f32 {
+    ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
+}
+
+/// Spawn completion, ally upkeep (team / invincible / follow) and the nearby-enemy list.
+fn summon_tick(s: &mut Shared) {
+    let (god, follow, fdist) = (s.ally_god, s.ally_follow, s.follow_dist);
+    let mut logs: Vec<String> = vec![];
+    let Some(g) = s.game.as_mut() else { return };
+    let chrs = g.all_chrs();
+    let pl = g.player();
+    let ppos = pl.and_then(|p| g.chr_pos(p));
+    // 1. pending spawn
+    let mut new_ally = None;
+    let mut done = false;
+    if let Some((npc, name, t0)) = s.pending_spawn.clone() {
+        if let Some(chr) = g.spawn_result() {
+            done = true;
+            match g.recruit(chr, name.clone(), true) {
+                Ok(a) => { logs.push(format!("已召唤「{name}」并编入我方阵营")); new_ally = Some(a); }
+                Err(e) => logs.push(format!("「{name}」已生成，但编入我方失败：{e}")),
+            }
+        } else if t0.elapsed() > Duration::from_secs(20) {
+            done = true;
+            logs.push(format!("召唤「{name}」({npc}) 超时：游戏没有生成角色（模型可能不存在或当前地图不支持）"));
+        }
+    }
+    // 2. allies upkeep
+    let team = g.player_team();
+    let mut gone = vec![];
+    for (i, a) in s.allies.iter().enumerate() {
+        let alive = chrs.contains(&a.chr) && g.chr_hp(a.chr).map_or(false, |h| h > 0);
+        if !alive { gone.push(i); continue; }
+        if let (Some(t), Some(cur)) = (team, g.chr_team(a.chr)) {
+            if t != 0 && cur != t { g.set_chr_team(a.chr, t); }
+        }
+        g.chr_no_damage(a.chr, god);
+        if follow {
+            if let (Some(pp), Some(ap)) = (ppos, g.chr_pos(a.chr)) {
+                if dist(pp, ap) > fdist { g.bring_to_player(a.chr); }
+            }
+        }
+    }
+    // 3. nearby hostile characters
+    let mut near = vec![];
+    if let (Some(pp), Some(t)) = (ppos, team) {
+        for &c in &chrs {
+            if Some(c) == pl || s.allies.iter().any(|a| a.chr == c) { continue; }
+            let (Some(hp), Some(pos)) = (g.chr_hp(c), g.chr_pos(c)) else { continue };
+            if hp <= 0 { continue; }
+            let d = dist(pp, pos);
+            if d > 80.0 || g.chr_team(c) == Some(t) { continue; }
+            let npc = g.chr_npc(c).unwrap_or(0);
+            if npc <= 0 { continue; }
+            near.push(Near { chr: c, npc, hp, max_hp: g.chr_max_hp(c).unwrap_or(hp), dist: d });
+        }
+    }
+    near.sort_by(|a, b| a.dist.total_cmp(&b.dist));
+    near.truncate(16);
+    for i in gone.into_iter().rev() {
+        let a = s.allies.remove(i);
+        logs.push(format!("队友「{}」已阵亡或离开当前区域", a.name));
+    }
+    if let Some(a) = new_ally { s.allies.push(a); }
+    if done { s.pending_spawn = None; }
+    s.nearby = near;
+    for l in logs { s.log(l); }
 }
 
 fn worker(sh: Arc<Mutex<Shared>>) {
@@ -149,6 +251,7 @@ fn worker(sh: Arc<Mutex<Shared>>) {
     let mut downed_at: Option<Instant> = None;
     let mut last_revive_try: Option<Instant> = None;
     let mut applied_deflect: Option<(usize, bool, bool)> = None;
+    let mut last_summon = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(10));
         let (vks, paused) = {
@@ -348,6 +451,14 @@ fn worker(sh: Arc<Mutex<Shared>>) {
             s.log("游戏已退出，连接断开");
         }
         s.dinfo = info;
+        if s.game.is_none() {
+            s.allies.clear();
+            s.nearby.clear();
+            s.pending_spawn = None;
+        } else if last_summon.elapsed() >= Duration::from_millis(250) {
+            last_summon = Instant::now();
+            summon_tick(&mut s);
+        }
     }
 }
 
@@ -360,7 +471,7 @@ use theme::{
 use eframe::egui::{Color32, FontId, RichText, Sense, Shape, Stroke, Vec2};
 
 #[derive(PartialEq, Clone, Copy)]
-enum Tab { Common, Item, Relic, Executor, About }
+enum Tab { Common, Item, Relic, Executor, Summon, About }
 
 #[derive(PartialEq, Clone, Copy)]
 enum ItemCat { Weapon, Talisman, Goods }
@@ -465,6 +576,11 @@ struct App {
     qty: u32,
     rattr: [Picker; 3],
     rdeb: [Picker; 3],
+    boss_group: usize,
+    boss_filter: String,
+    boss_sel: Option<usize>,
+    custom_npc: i32,
+    custom_think: i32,
 }
 
 impl App {
@@ -493,6 +609,8 @@ impl App {
             dinfo: DeflectInfo::default(),
             hotkeys: init.hotkeys,
             hotkey_paused: false,
+            allies: vec![], ally_god: true, ally_follow: true, follow_dist: 25.0,
+            pending_spawn: None, nearby: vec![],
             dirty: false, log: vec![],
         }));
         { let sh2 = sh.clone(); std::thread::spawn(move || worker(sh2)); }
@@ -509,6 +627,7 @@ impl App {
             eff: [Picker::new(), Picker::new(), Picker::new()], art: Picker::new(), mag: [Picker::new(), Picker::new()],
             tier: 0, eff_tier: 0, qty: 1,
             rattr: [Picker::new(), Picker::new(), Picker::new()], rdeb: [Picker::new(), Picker::new(), Picker::new()],
+            boss_group: 0, boss_filter: String::new(), boss_sel: None, custom_npc: 0, custom_think: 0,
         };
         if restored { app.sh.lock().unwrap().log("已自动恢复上次状态"); }
         match std::env::var("JIMI_TEST_TAB").as_deref() { // dev only
@@ -517,6 +636,7 @@ impl App {
             Ok("goods") => { app.tab = Tab::Item; app.cat = ItemCat::Goods; app.gb.cat = Some("投掷物".into()); }
             Ok("relic") => app.tab = Tab::Relic,
             Ok("exec") => app.tab = Tab::Executor,
+            Ok("summon") => { app.tab = Tab::Summon; app.boss_sel = Some(3); }
             _ => {}
         }
         app.connect();
@@ -700,9 +820,10 @@ impl eframe::App for App {
                 (Tab::Item,     "02 · ARMORY", "物品 / 装备", "武器 · 护符 · 道具 · 收藏"),
                 (Tab::Relic,    "03 · RELICS", "遗 物",       "词条 · 深夜遗物注入"),
                 (Tab::Executor, "04 · PARRY",  "自动格挡",    "Hitbox 受击直触弹刀"),
-                (Tab::About,    "05 · CODEX",  "说 明",       "使用说明 · 特征码地址"),
+                (Tab::Summon,   "05 · ALLY",   "召唤 BOSS",   "召唤助战 · 策反敌人"),
+                (Tab::About,    "06 · CODEX",  "说 明",       "使用说明 · 特征码地址"),
             ];
-            ui.columns(5, |cols| {
+            ui.columns(6, |cols| {
                 for (i, (t, num, name, sub)) in tabs.into_iter().enumerate() {
                     if nav_tab(&mut cols[i], num, name, sub, self.tab == t).clicked() {
                         self.tab = t;
@@ -734,6 +855,7 @@ impl eframe::App for App {
                 Tab::Item => self.ui_item(ui),
                 Tab::Relic => self.ui_relic(ui),
                 Tab::Executor => self.ui_exec(ui),
+                Tab::Summon => self.ui_summon(ui),
                 Tab::About => self.ui_about(ui),
             });
         });
@@ -746,7 +868,11 @@ impl eframe::App for App {
             s.deflect = false;
             s.fly_mode = false;
             s.twiggy_tear = false;
-            if let Some(g) = s.game.as_mut() { g.restore_all(); g.p.free(g.scratch); }
+            let allies = std::mem::take(&mut s.allies);
+            if let Some(g) = s.game.as_mut() {
+                for a in &allies { g.dismiss(a); }
+                g.restore_all(); g.p.free(g.scratch);
+            }
         }
     }
 }
@@ -1211,6 +1337,158 @@ impl App {
         });
     }
 
+    fn summon(&mut self, npc: i32, think: i32, name: String) {
+        let mut s = self.sh.lock().unwrap();
+        if s.pending_spawn.is_some() { s.log("上一个召唤还在加载中，请稍等"); return; }
+        let r = match s.game.as_mut() {
+            None => Err("未连接游戏".to_string()),
+            Some(g) => match g.player().and_then(|p| g.chr_pos(p)) {
+                None => Err("读不到玩家位置（先进入游戏）".into()),
+                Some(p) => g.request_spawn(npc, think, [p[0] + 2.0, p[1] + 0.5, p[2] + 2.0]),
+            },
+        };
+        match r {
+            Ok(()) => {
+                s.pending_spawn = Some((npc, name.clone(), Instant::now()));
+                s.log(format!("正在召唤「{name}」（c{:04} · NpcParam {npc}），首次加载模型可能要几秒…", npc / 10000));
+            }
+            Err(e) => s.log(format!("召唤失败：{e}")),
+        }
+    }
+
+    fn ui_summon(&mut self, ui: &mut egui::Ui) {
+        let pending = self.sh.lock().unwrap().pending_spawn.as_ref().map(|p| p.1.clone());
+        card_tagged(ui, "SUMMON", "召唤 BOSS 助战", |ui| {
+            ui.horizontal(|ui| {
+                for (i, g) in BOSS_GROUPS.iter().enumerate() {
+                    let n = self.lists.bosses.iter().filter(|b| b.group == *g).count();
+                    if chip(ui, self.boss_group == i, &format!("{g} ({n})"), None) { self.boss_group = i; }
+                }
+                ui.add_space(12.0);
+                ui.add(egui::TextEdit::singleline(&mut self.boss_filter).hint_text("搜索名字 / 编号").desired_width(200.0));
+            });
+            ui.add_space(4.0);
+            let f = self.boss_filter.trim().to_lowercase();
+            let shown: Vec<usize> = (0..self.lists.bosses.len()).filter(|&i| {
+                let b = &self.lists.bosses[i];
+                if f.is_empty() { b.group == BOSS_GROUPS[self.boss_group] }
+                else { b.name.to_lowercase().contains(&f) || b.npc.to_string().contains(&f) || format!("c{:04}", b.npc / 10000).contains(&f) }
+            }).collect();
+            let total_w = ui.available_width();
+            ui.horizontal_top(|ui| {
+                egui::Frame::new().fill(Color32::from_rgba_premultiplied(6, 3, 14, 160)).corner_radius(8).inner_margin(8).show(ui, |ui| { ui.vertical(|ui| {
+                    ui.set_width(total_w * 0.58);
+                    egui::ScrollArea::vertical().id_salt("bosses").max_height(300.0).auto_shrink([false, true]).show_rows(ui, 34.0, shown.len(), |ui, range| {
+                        for k in range {
+                            let i = shown[k];
+                            let b = &self.lists.bosses[i];
+                            ui.horizontal(|ui| {
+                                if ui.selectable_label(self.boss_sel == Some(i), RichText::new(&b.name).size(20.0)).clicked() { self.boss_sel = Some(i); }
+                                ui.label(RichText::new(format!("c{:04} · HP {}", b.npc / 10000, b.hp)).color(DIM).small());
+                            });
+                        }
+                    });
+                }); });
+                ui.add_space(14.0);
+                ui.vertical(|ui| {
+                    ui.set_width(ui.available_width());
+                    if let Some(b) = self.boss_sel.and_then(|i| self.lists.bosses.get(i)) {
+                        ui.label(RichText::new(&b.name).size(24.0).strong().color(ORCHID));
+                        ui.label(RichText::new(format!("{} · 模型 c{:04}", b.group, b.npc / 10000)).color(DIM));
+                        ui.label(RichText::new(format!("NpcParam {} · 思考 {}", b.npc, b.think)).color(DIM));
+                        ui.add_space(8.0);
+                        let (npc, think, name) = (b.npc, b.think, b.name.clone());
+                        let label = if pending.is_some() { "加载中…" } else { "召唤到身边" };
+                        if chamfer_btn(ui, label, true, Vec2::new(200.0, 44.0)).clicked() && pending.is_none() {
+                            self.summon(npc, think, name);
+                        }
+                    } else {
+                        ui.label(RichText::new("← 先在左边选一个 BOSS").size(18.0).color(MUTED));
+                    }
+                    ui.add_space(14.0);
+                    ui.label(RichText::new("按编号召唤").color(DIM));
+                    ui.horizontal(|ui| {
+                        ui.label("NpcParam");
+                        ui.add_sized([150.0, 30.0], egui::DragValue::new(&mut self.custom_npc).range(0..=999_999_999).speed(0));
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("思考 ID");
+                        ui.add_sized([150.0, 30.0], egui::DragValue::new(&mut self.custom_think).range(0..=999_999_999).speed(0));
+                        ui.label(RichText::new("0 = 同上").color(MUTED).small());
+                    });
+                    if chamfer_btn(ui, "按编号召唤", false, Vec2::new(140.0, 34.0)).clicked() && pending.is_none() && self.custom_npc >= 10000 {
+                        let (npc, think) = (self.custom_npc, if self.custom_think > 0 { self.custom_think } else { self.custom_npc });
+                        let name = self.lists.npc_name(npc);
+                        self.summon(npc, think, name);
+                    }
+                });
+            });
+        });
+        ui.add_space(10.0);
+        let mut s = self.sh.lock().unwrap();
+        card_tagged(ui, "ALLIES", "队友设置与列表", |ui| {
+            toggle(ui, &mut s.ally_god, "队友无敌", "召唤 / 策反来的队友不会受到伤害", "推荐");
+            toggle(ui, &mut s.ally_follow, "跟随我", "离得太远时自动把队友传送到身边", "推荐");
+            if s.ally_follow {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("跟随距离").color(DIM));
+                    ui.add(egui::Slider::new(&mut s.follow_dist, 8.0..=80.0).suffix(" 米"));
+                });
+            }
+            ui.add_space(6.0);
+            if s.allies.is_empty() {
+                ui.label(RichText::new("还没有队友。召唤 BOSS 或在下面策反附近的敌人。").color(MUTED));
+            }
+            let mut dismiss: Option<usize> = None;
+            let mut pull: Option<usize> = None;
+            let allies = s.allies.clone();
+            for (i, a) in allies.iter().enumerate() {
+                let (hp, max) = s.game.as_ref().map_or((0, 0), |g| (g.chr_hp(a.chr).unwrap_or(0), g.chr_max_hp(a.chr).unwrap_or(0)));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(format!("{} {}", if a.spawned { "✦" } else { "⇄" }, a.name)).size(19.0).color(GOOD));
+                    ui.label(RichText::new(format!("c{:04} · HP {hp}/{max}", a.npc / 10000)).color(DIM));
+                    if chamfer_btn(ui, "拉过来", false, Vec2::new(76.0, 28.0)).clicked() { pull = Some(i); }
+                    if chamfer_btn(ui, if a.spawned { "解散（消失）" } else { "解散（恢复敌对）" }, false, Vec2::new(140.0, 28.0)).clicked() { dismiss = Some(i); }
+                });
+            }
+            if !allies.is_empty() && chamfer_btn(ui, "全部解散", false, Vec2::new(110.0, 30.0)).clicked() {
+                let all = std::mem::take(&mut s.allies);
+                if let Some(g) = s.game.as_mut() { for a in &all { g.dismiss(a); } }
+                s.log(format!("已解散全部 {} 个队友", all.len()));
+            }
+            if let Some(i) = pull { if let Some(g) = s.game.as_ref() { g.bring_to_player(allies[i].chr); } }
+            if let Some(i) = dismiss {
+                let a = s.allies.remove(i);
+                if let Some(g) = s.game.as_mut() { g.dismiss(&a); }
+                s.log(format!("已解散「{}」", a.name));
+            }
+        });
+        ui.add_space(10.0);
+        card_tagged(ui, "RECRUIT", "策反附近的敌人 / BOSS", |ui| {
+            ui.label(RichText::new("把 80 米内的敌人改成我方阵营，它会帮你打其他敌人（按距离排序）。").size(15.5).color(DIM));
+            let near = s.nearby.clone();
+            if near.is_empty() {
+                ui.label(RichText::new(if s.game.is_some() { "附近没有可策反的敌人" } else { "未连接游戏" }).color(MUTED));
+            }
+            let mut pick: Option<Near> = None;
+            for n in &near {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new(self.lists.npc_name(n.npc)).size(19.0).color(TEXT));
+                    ui.label(RichText::new(format!("{:.0} 米 · HP {}/{}", n.dist, n.hp, n.max_hp)).color(DIM));
+                    if chamfer_btn(ui, "策反", true, Vec2::new(70.0, 28.0)).clicked() { pick = Some(n.clone()); }
+                });
+            }
+            if let Some(n) = pick {
+                let name = self.lists.npc_name(n.npc);
+                let r = match s.game.as_mut() { Some(g) => g.recruit(n.chr, name.clone(), false), None => Err("未连接游戏".into()) };
+                match r {
+                    Ok(a) => { s.allies.push(a); s.log(format!("已策反「{name}」")); }
+                    Err(e) => s.log(format!("策反「{name}」失败：{e}")),
+                }
+            }
+        });
+    }
+
     fn ui_about(&mut self, ui: &mut egui::Ui) {
         card_tagged(ui, "CODEX", "使用说明", |ui| {
             for t in [
@@ -1219,6 +1497,7 @@ impl App {
                 "3. 热键：支持点击右侧按键徽章自定义任意键盘/组合键/鼠标侧键（Esc 取消，Delete 清除），默认 F1 锁血、F2 无敌、F4 自动格挡、F5 锁蓝、F6 锁绿、F7 无限大招/技艺、F8 倒地三秒复活、F9 无限道具、F10 免疫异常、Alt+6 飞行模式、Alt+7 向上飞行、Alt+8 向下飞行（数字键兼容主键盘与小键盘）。",
                 "4. 新增快捷升级（1–15 级原生属性重算）、卢恩掉落倍率、死亡不掉卢恩（细枝破露滴原生露滴与图标）、局内一键通关与物品/装备收藏。",
                 "5. 自定义热键与物品收藏始终自动保存在 Jimi_killer.json；开启「记住上次状态」后还会保存开关、倍率与弹刀参数。关闭本程序会自动还原倍率、无敌、无限道具、细枝破露滴、复活状态、飞行与受击 Hook。",
+                "6. 召唤 BOSS：用游戏自带的调试生成器在身边生成所选 BOSS，并改成你的阵营帮你打怪；也可以把附近的敌人 / BOSS 直接策反。默认队友无敌、离太远自动传送到身边；解散时召唤的会消失，策反的会恢复敌对。",
                 "仅限离线游玩，不要用于正版联机。",
             ] { ui.label(RichText::new(t).size(16.5).color(TEXT)); }
         });

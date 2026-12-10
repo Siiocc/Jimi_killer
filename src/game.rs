@@ -31,6 +31,20 @@ const ORIG_PHYS_WRITE_BYTES: [u8; 16] = [
     0xF3, 0x0F, 0x11, 0x7B, 0x74,
     0xF3, 0x44, 0x0F, 0x11, 0x43, 0x78,
 ];
+/// CSDebugChrCreator (WorldChrMan-owned debug spawner). Layout verified against nightreign.exe 1.03.3:
+/// STEP_Idle/STEP_Load/STEP_LoadWait stepper, WorldChrMan::CreateDebugChr(init = creator+0xB0),
+/// creator+0x1B0 = last created ChrIns. Same layout as Elden Ring.
+const DCC_STEP_REQ: usize = 0x44;
+const DCC_POS: usize = 0xB0;
+const DCC_NPC: usize = 0xF0;
+const DCC_THINK: usize = 0xF4;
+const DCC_EVENT: usize = 0xF8;
+const DCC_TALK: usize = 0xFC;
+const DCC_NAME: usize = 0x100;
+const DCC_COUNT: usize = 0x19C;
+const DCC_LAST: usize = 0x1B0;
+/// NpcParam.teamType (Smithbox NR paramdef)
+const NPCPARAM_TEAM: usize = 0x133;
 /// Native Nightreign Twiggy Cracked Tear (细枝破露滴) SpEffect ID — prevents rune/level loss on death with genuine HUD icon.
 pub const TWIGGY_TEAR_SPEFFECT: i32 = 511_019;
 
@@ -81,6 +95,19 @@ pub struct Game {
     twiggy_active: bool,
     revive_added_102120: bool,
     revive_armed: bool,
+    dcc_vtable: Option<usize>,
+    dcc_slot: Option<usize>,
+    team_off: Option<usize>,
+}
+
+/// A character recruited as an ally (spawned by us or converted from an enemy).
+#[derive(Clone, Debug)]
+pub struct Ally {
+    pub chr: usize,
+    pub npc: i32,
+    pub name: String,
+    pub old_team: u8,
+    pub spawned: bool,
 }
 
 /// (name, pattern, add to match, Some((disp offset, instruction length)) for rip-relative globals)
@@ -161,6 +188,9 @@ impl Game {
             twiggy_active: false,
             revive_added_102120: false,
             revive_armed: false,
+            dcc_vtable: None,
+            dcc_slot: None,
+            team_off: None,
         })
     }
 
@@ -787,6 +817,130 @@ impl Game {
         if self.p.run(self.scratch + 0x400, 0, 5000) { Ok(format!("已注入遗物 {relic}")) } else { Err("远程调用超时/失败".into()) }
     }
 
+    // ---------- boss summon / recruit ----------
+    /// Find WorldChrMan's CSDebugChrCreator (pointer slot located by RTTI vtable, cached).
+    pub fn debug_creator(&mut self) -> Result<usize, String> {
+        let w = self.p.ptr(self.b.world_chr_man).ok_or("WorldChrMan 为空（先进入游戏）")?;
+        if let Some(off) = self.dcc_slot {
+            if let (Some(c), Some(vt)) = (self.p.ptr(w + off), self.dcc_vtable) {
+                if self.p.ptr(c) == Some(vt) { return Ok(c); }
+            }
+        }
+        if self.dcc_vtable.is_none() {
+            self.dcc_vtable = self.p.rtti_vtable("CSDebugChrCreator@CS");
+        }
+        let vt = self.dcc_vtable.ok_or("找不到 CSDebugChrCreator 的虚表（RTTI）")?;
+        let raw = self.p.read_bytes(w + 0x10000, 0x10000).ok_or("读取 WorldChrMan 失败")?;
+        for (i, c) in raw.chunks_exact(8).enumerate() {
+            let p = u64::from_le_bytes(c.try_into().unwrap()) as usize;
+            if p > 0x10000 && p & 7 == 0 && self.p.ptr(p) == Some(vt) {
+                self.dcc_slot = Some(0x10000 + i * 8);
+                return Ok(p);
+            }
+        }
+        Err("WorldChrMan 里没有调试生成器（游戏版本不符？）".into())
+    }
+
+    /// Ask the game's debug creator to spawn `c{model}` with the given NpcParam / NpcThinkParam
+    /// at `pos`. The game loads resources and creates the character on its own thread;
+    /// poll [`Game::spawn_result`] afterwards.
+    pub fn request_spawn(&mut self, npc: i32, think: i32, pos: [f32; 3]) -> Result<(), String> {
+        let c = self.debug_creator()?;
+        let model = npc / 10000;
+        if !(1..=9999).contains(&model) { return Err(format!("NpcParam {npc} 推不出模型编号")); }
+        let mut name = [0u16; 0x20];
+        for (i, ch) in format!("c{model:04}").encode_utf16().enumerate() { name[i] = ch; }
+        let name_b: Vec<u8> = name.iter().flat_map(|c| c.to_le_bytes()).collect();
+        let mut posb = [0u8; 16];
+        for i in 0..3 { posb[i * 4..i * 4 + 4].copy_from_slice(&pos[i].to_le_bytes()); }
+        let ok = self.p.write_bytes(c + DCC_POS, &posb)
+            && self.p.w(c + DCC_NPC, npc)
+            && self.p.w(c + DCC_THINK, think)
+            && self.p.w(c + DCC_EVENT, 0i32)
+            && self.p.w(c + DCC_TALK, 0i32)
+            && self.p.write_bytes(c + DCC_NAME, &name_b)
+            && self.p.w(c + DCC_COUNT, 1i32)
+            && self.p.w(c + DCC_LAST, 0u64)
+            && self.p.w(c + DCC_STEP_REQ, 1u8);
+        if ok { Ok(()) } else { Err("写入生成请求失败".into()) }
+    }
+
+    /// The character created by the last request (None while loading).
+    pub fn spawn_result(&mut self) -> Option<usize> {
+        let c = self.debug_creator().ok()?;
+        self.p.ptr(c + DCC_LAST).filter(|&p| p > 0x10000)
+    }
+
+    /// ChrIns field offsets in NR differ from ER, so find npc_param_id by matching live enemies
+    /// against NpcParam: [o] = row id, [o+4] = id/10000 (model), [o+0xC] = NpcParam.teamType.
+    pub fn team_offset(&mut self) -> Option<usize> {
+        if self.team_off.is_some() { return self.team_off; }
+        let t = self.param_table("NpcParam")?;
+        let rows: HashMap<i32, usize> = self.param_rows(t).into_iter().collect();
+        let pl = self.player();
+        let mut votes: HashMap<usize, u32> = HashMap::new();
+        for chr in self.all_chrs() {
+            if Some(chr) == pl { continue; }
+            let Some(raw) = self.p.read_bytes(chr, 0x140) else { continue };
+            let i32at = |o: usize| i32::from_le_bytes(raw[o..o + 4].try_into().unwrap());
+            for o in (0x40..0x120).step_by(4) {
+                let id = i32at(o);
+                if id < 10000 || i32at(o + 4) != id / 10000 { continue; }
+                let Some(&row) = rows.get(&id) else { continue };
+                if self.p.r::<u8>(row + NPCPARAM_TEAM) == Some(raw[o + 0xC]) {
+                    *votes.entry(o).or_default() += 1;
+                }
+            }
+        }
+        let (o, n) = votes.into_iter().max_by_key(|v| v.1)?;
+        if n < 2 { return None; }
+        self.team_off = Some(o + 0xC);
+        self.team_off
+    }
+    pub fn chr_npc(&mut self, chr: usize) -> Option<i32> { let o = self.team_offset()?; self.p.r(chr + o - 0xC) }
+    pub fn chr_team(&mut self, chr: usize) -> Option<u8> { let o = self.team_offset()?; self.p.r(chr + o) }
+    pub fn set_chr_team(&mut self, chr: usize, team: u8) -> bool {
+        match self.team_offset() { Some(o) => self.p.w(chr + o, team), None => false }
+    }
+    /// Team the ally should join: the player's own team.
+    pub fn player_team(&mut self) -> Option<u8> { let pl = self.player()?; self.chr_team(pl) }
+
+    pub fn recruit(&mut self, chr: usize, name: String, spawned: bool) -> Result<Ally, String> {
+        self.team_offset().ok_or("还没定位到阵营字段（附近需要有至少两个敌人）")?;
+        let team = self.player_team().filter(|&t| t != 0).ok_or("读取玩家阵营失败")?;
+        let old_team = self.chr_team(chr).ok_or("读取目标阵营失败")?;
+        let npc = self.chr_npc(chr).unwrap_or(0);
+        if !self.set_chr_team(chr, team) { return Err("写入阵营失败".into()); }
+        Ok(Ally { chr, npc, name, old_team, spawned })
+    }
+    pub fn dismiss(&mut self, a: &Ally) {
+        if !self.all_chrs().contains(&a.chr) { return; }
+        if a.spawned {
+            self.chr_no_damage(a.chr, false);
+            if let Some(d) = self.module(a.chr, 0) { self.p.w(d + 0x140, 0i32); }
+        } else {
+            self.chr_no_damage(a.chr, false);
+            self.set_chr_team(a.chr, a.old_team);
+        }
+    }
+    pub fn chr_no_damage(&self, chr: usize, on: bool) {
+        if let Some(d) = self.module(chr, 0) {
+            if let Some(v) = self.p.r::<u8>(d + 0x189) {
+                let nv = if on { v | 8 } else { v & !8 };
+                if nv != v { self.p.w(d + 0x189, nv); }
+            }
+        }
+    }
+    pub fn chr_max_hp(&self, chr: usize) -> Option<i32> { self.p.r(self.module(chr, 0)? + 0x144) }
+    /// Teleport `chr` next to the player (physics position).
+    pub fn bring_to_player(&self, chr: usize) {
+        let (Some(pl), Some(ph)) = (self.player(), self.module(chr, 0x68)) else { return };
+        let Some(p) = self.chr_pos(pl) else { return };
+        self.p.w(ph + 0x70, p[0] + 1.5);
+        self.p.w(ph + 0x74, p[1] + 0.3);
+        self.p.w(ph + 0x78, p[2] + 1.5);
+    }
+
     // ---------- characters (diagnostic / tests) ----------
     #[allow(dead_code)]
     pub fn chr_pos(&self, chr: usize) -> Option<[f32; 3]> {
@@ -841,6 +995,28 @@ fn effect_cap(id: i32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// RTTI lookup used by the boss summon must find CSDebugChrCreator's vtable (RVA 0x2C1CBE0 in 1.03.3).
+    #[test]
+    fn debug_creator_vtable_on_disk_exe() {
+        let path = "D:/SteamLibrary/steamapps/common/ELDEN RING NIGHTREIGN/Game/nightreign.exe";
+        let Ok(d) = std::fs::read(path) else { return };
+        let u32at = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap()) as usize;
+        let pe = u32at(0x3c);
+        let nsec = u16::from_le_bytes(d[pe + 6..pe + 8].try_into().unwrap()) as usize;
+        let opt = u16::from_le_bytes(d[pe + 20..pe + 22].try_into().unwrap()) as usize;
+        let image = 0x1_4000_0000usize;
+        let mut sec = HashMap::new();
+        for i in 0..nsec {
+            let o = pe + 24 + opt + 40 * i;
+            let name = String::from_utf8_lossy(&d[o..o + 8]).trim_end_matches('\0').to_string();
+            let (va, rsz, rptr) = (u32at(o + 12), u32at(o + 16), u32at(o + 20));
+            sec.entry(name).or_insert((image + va, d[rptr..rptr + rsz].to_vec()));
+        }
+        let (db, dd) = &sec[".data"];
+        let (rb, rd) = &sec[".rdata"];
+        let vt = crate::mem::rtti_vtable_in(image, *db, dd, *rb, rd, "CSDebugChrCreator@CS");
+        assert_eq!(vt.map(|v| v - image), Some(0x2C1CBE0));
+    }
     /// Run the exact signature table against the on-disk exe (file offsets mapped to RVAs).
     #[test]
     fn sigs_resolve_on_disk_exe() {
