@@ -104,6 +104,121 @@ impl Asm {
         a.bytes()
     }
 
+    /// TlsSetValue(*tls_index_ptr, ctx_val); SetLevel(pgd, lv); SyncLevel(pgd); UpdateEquip(pgd); SyncChrStats(pgd)
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_level(
+        tls_set: usize,
+        tls_index: usize,
+        ctx_val: usize,
+        pgd: usize,
+        level: u32,
+        f_set: usize,
+        f_sync: usize,
+        f_equip: usize,
+        f_chr: usize,
+    ) -> Vec<u8> {
+        let mut a = Asm::new();
+        a.b(&[0x53]) // push rbx
+            .sub_rsp(0x20)
+            .mov_rax(tls_index).b(&[0x8B, 0x08]) // mov ecx, [rax]
+            .mov_rdx(ctx_val)
+            .mov_rax(tls_set).call_rax()
+            .mov_rcx(pgd)
+            .b(&[0x48, 0x89, 0xCB])              // mov rbx, rcx
+            .mov_edx_imm(level)
+            .mov_rax(f_set).call_rax()
+            .b(&[0x48, 0x89, 0xD9]).mov_rax(f_sync).call_rax()
+            .b(&[0x48, 0x89, 0xD9]).mov_rax(f_equip).call_rax()
+            .b(&[0x48, 0x89, 0xD9]).mov_rax(f_chr).call_rax()
+            .add_rsp(0x20)
+            .b(&[0x5B]) // pop rbx
+            .ret();
+        a.bytes()
+    }
+
+    /// Inline hook trampoline at PlayerGameData::AddRunes (0x2098c0, overwrites 16 bytes).
+    /// State block at `state_addr`:
+    ///   +0x00 u8  enabled
+    ///   +0x01 u8  bypass (set to 1 during trainer's manual add_currency calls)
+    ///   +0x04 f32 multiplier
+    pub fn rune_mul_trampoline(state_addr: usize, add_runes_addr: usize) -> Vec<u8> {
+        let mut a = Asm::new();
+        let mut skip = Vec::with_capacity(3);
+        a.mov_rax(state_addr)
+            .b(&[0x80, 0x38, 0x00]);                 // cmp byte ptr [rax], 0
+        skip.push(a.jcc_rel32([0x0F, 0x84]));        // je orig
+        a.b(&[0x80, 0x78, 0x01, 0x00]);              // cmp byte ptr [rax+1], 0
+        skip.push(a.jcc_rel32([0x0F, 0x85]));        // jne orig (bypass)
+        a.b(&[0x85, 0xD2]);                          // test edx, edx
+        skip.push(a.jcc_rel32([0x0F, 0x8E]));        // jle orig (don't touch spending/negative)
+
+        // Positive rune gain: edx = clamp(round(edx * mul), 1, 999_999_999)
+        a.b(&[0xF3, 0x0F, 0x2A, 0xC2])               // cvtsi2ss xmm0, edx
+            .b(&[0xF3, 0x0F, 0x59, 0x40, 0x04])      // mulss xmm0, dword ptr [rax+4]
+            .b(&[0xB8]).d(0x4E6E_6B28)               // mov eax, 999999999.0f (~1e9)
+            .b(&[0x66, 0x0F, 0x6E, 0xC8])            // movd xmm1, eax
+            .b(&[0xF3, 0x0F, 0x5D, 0xC1])            // minss xmm0, xmm1
+            .b(&[0xF3, 0x0F, 0x2C, 0xD0])            // cvttss2si edx, xmm0
+            .b(&[0x83, 0xFA, 0x01]);                 // cmp edx, 1
+        let ok_min = a.jcc_rel32([0x0F, 0x8D]);      // jge ok_min
+        a.b(&[0xBA]).d(1);                           // mov edx, 1
+        a.patch_rel32(ok_min);
+
+        for p in skip { a.patch_rel32(p); }
+        // Exact 16 original bytes at AddRunes (0x2098c0):
+        //   mov [rsp+8], rbx; push rdi; sub rsp, 0x20; mov edi, [rcx+0x6c]; mov rbx, rcx
+        a.b(&[
+            0x48, 0x89, 0x5C, 0x24, 0x08,
+            0x57,
+            0x48, 0x83, 0xEC, 0x20,
+            0x8B, 0x79, 0x6C,
+            0x48, 0x8B, 0xD9,
+        ]);
+        a.jmp_abs(add_runes_addr + 16);
+        a.bytes()
+    }
+
+    /// Inline hook trampoline at CSChrPhysicsModule position writeback (0x470933, overwrites 16 bytes).
+    /// Replaces Y (xmm7) with `*(f32*)(state_addr + 4)` ONLY for MainPlayer when `*(u8*)state_addr == 1`,
+    /// keeping native WASD / sprint / camera X & Z movement completely intact.
+    pub fn fly_trampoline(
+        state_addr: usize,
+        world_chr_man: usize,
+        main_player_off: u32,
+        phys_write_addr: usize,
+    ) -> Vec<u8> {
+        let mut a = Asm::new();
+        let mut to_orig = Vec::with_capacity(5);
+
+        // Save rcx & rax (safe scratch regs at 0x470933: rax was just overwritten at 0x470927, rcx overwritten at 0x47094a)
+        a.mov_rax(state_addr).b(&[0x80, 0x38, 0x00]); // cmp byte ptr [rax], 0
+        to_orig.push(a.jcc_rel32([0x0F, 0x84]));      // je orig
+
+        // Verify rbx == *(*(*(*WorldChrMan + main_player_off) + 0x1B8) + 0x68)
+        a.mov_rcx(world_chr_man).b(&[0x48, 0x8B, 0x09]).b(&[0x48, 0x85, 0xC9]);
+        to_orig.push(a.jcc_rel32([0x0F, 0x84]));
+        a.b(&[0x48, 0x8B, 0x89]).d(main_player_off).b(&[0x48, 0x85, 0xC9]);
+        to_orig.push(a.jcc_rel32([0x0F, 0x84]));
+        a.b(&[0x48, 0x8B, 0x89, 0xB8, 0x01, 0x00, 0x00]).b(&[0x48, 0x85, 0xC9]);
+        to_orig.push(a.jcc_rel32([0x0F, 0x84]));
+        a.b(&[0x48, 0x8B, 0x49, 0x68]).b(&[0x48, 0x39, 0xCB]); // mov rcx,[rcx+0x68]; cmp rbx, rcx
+        to_orig.push(a.jcc_rel32([0x0F, 0x85]));               // jne orig
+
+        // Active fly mode for MainPlayer: keep X (xmm6) and Z (xmm8), override Y with target_y
+        a.b(&[0xF3, 0x0F, 0x10, 0x78, 0x04]); // movss xmm7, dword ptr [rax+4]
+
+        for p in to_orig { a.patch_rel32(p); }
+        // Exact 16 original bytes at 0x470933:
+        //   movss [rbx+0x70], xmm6; movss [rbx+0x74], xmm7; movss [rbx+0x78], xmm8
+        a.b(&[
+            0xF3, 0x0F, 0x11, 0x73, 0x70,
+            0xF3, 0x0F, 0x11, 0x7B, 0x74,
+            0xF3, 0x44, 0x0F, 0x11, 0x43, 0x78,
+        ]);
+        a.jmp_abs(phys_write_addr + 16);
+        a.bytes()
+    }
+
     /// TlsSetValue(*tls_index_ptr, ctx_val); func(rcx, edx, 1) — used for AddSpEffect (r8b=1 applies locally) & RemoveSpEffect
     pub fn call_tls_rcx_edx(tls_set: usize, tls_index: usize, ctx_val: usize, rcx: usize, edx: u32, func: usize) -> Vec<u8> {
         let mut a = Asm::new();
@@ -226,8 +341,12 @@ mod tests {
         println!("SOUL {}", hex(Asm::add_soul(0x1111, -5, 0x2222)));
         let tr = Asm::auto_deflect_trampoline(0x7ff0_0000_2000, 0x7ff7_3c5d_f0a8, 0x174E8, 0x7ff7_38d9_7fd0, 0x7ff7_38e0_a095);
         assert_eq!(tr.len(), 326);
+        let rm = Asm::rune_mul_trampoline(0x7ff0_0000_2400, 0x7ff7_38bd_98c0);
+        assert!(rm.len() < 0x180);
+        let fl = Asm::fly_trampoline(0x7ff0_0000_2600, 0x7ff7_3c5d_f0a8, 0x174E8, 0x7ff7_38e4_0933);
+        assert!(fl.len() < 0x180);
         let j = Asm::jmp_abs_14(0x7ff0_0000_2010);
         assert_eq!(&j[..6], &[0xFF, 0x25, 0, 0, 0, 0]);
-        println!("DEFLECT ({} bytes) {}", tr.len(), hex(tr));
+        println!("DEFLECT ({}B) RUNEMUL ({}B) FLY ({}B)", tr.len(), rm.len(), fl.len());
     }
 }

@@ -10,9 +10,9 @@ mod theme;
 use eframe::egui;
 use game::{Game, ItemReq, AUTO_SLOT};
 use input::{
-    CaptureEvent, KeyCapture, DEFAULT_HOTKEYS, HK_CLEAR, HK_DEFLECT, HK_GOD, HK_IMMUNE,
-    HK_INF_GOODS, HK_INF_SKILL, HK_LOCK_FP, HK_LOCK_HP, HK_LOCK_ST, HK_REVIVE, HOTKEY_COUNT,
-    HOTKEY_NAMES,
+    CaptureEvent, KeyCapture, DEFAULT_HOTKEYS, HK_CLEAR, HK_DEFLECT, HK_FLY, HK_FLY_DOWN,
+    HK_FLY_UP, HK_GOD, HK_IMMUNE, HK_INF_GOODS, HK_INF_SKILL, HK_LOCK_FP, HK_LOCK_HP,
+    HK_LOCK_ST, HK_REVIVE, HK_TWIGGY, HOTKEY_COUNT, HOTKEY_NAMES,
 };
 use std::collections::BTreeSet;
 use std::sync::{Arc, Mutex};
@@ -114,6 +114,10 @@ struct Shared {
     inf_skill: bool,
     auto_revive: bool,
     inf_goods: bool,
+    twiggy_tear: bool,
+    fly_mode: bool,
+    fly_speed: f32,
+    fly_y: Option<f32>,
     revive_countdown: Option<f32>,
     deflect: bool,
     dcfg: DeflectCfg,
@@ -137,6 +141,11 @@ fn worker(sh: Arc<Mutex<Shared>>) {
     let mut was_god = false;
     let mut was_goods = false;
     let mut was_revive = false;
+    let mut was_twiggy = false;
+    let mut last_twiggy_chk: Option<Instant> = None;
+    let mut was_fly = false;
+    let mut fly_y = 0.0f32;
+    let mut last_fly_pl: Option<usize> = None;
     let mut downed_at: Option<Instant> = None;
     let mut last_revive_try: Option<Instant> = None;
     let mut applied_deflect: Option<(usize, bool, bool)> = None;
@@ -147,6 +156,8 @@ fn worker(sh: Arc<Mutex<Shared>>) {
             (s.hotkeys, s.hotkey_paused)
         };
         let hk = keys.poll(&vks, paused);
+        let fly_up_held = !paused && input::is_combo_down(vks[HK_FLY_UP]);
+        let fly_dn_held = !paused && input::is_combo_down(vks[HK_FLY_DOWN]);
         let mut s = sh.lock().unwrap();
         let kn = |idx: usize| input::vk_name(vks[idx]);
         if hk[HK_LOCK_HP] { s.lock_hp = !s.lock_hp; let v = s.lock_hp; s.dirty = true; sound::play(v); s.log(format!("[{}] 锁血 {}", kn(HK_LOCK_HP), onoff(v))); }
@@ -157,6 +168,8 @@ fn worker(sh: Arc<Mutex<Shared>>) {
         if hk[HK_INF_SKILL] { s.inf_skill = !s.inf_skill; let v = s.inf_skill; s.dirty = true; sound::play(v); s.log(format!("[{}] 无限大招/技艺 {}", kn(HK_INF_SKILL), onoff(v))); }
         if hk[HK_REVIVE] { s.auto_revive = !s.auto_revive; let v = s.auto_revive; s.dirty = true; sound::play(v); s.log(format!("[{}] 倒地三秒复活 {}", kn(HK_REVIVE), onoff(v))); }
         if hk[HK_INF_GOODS] { s.inf_goods = !s.inf_goods; let v = s.inf_goods; s.dirty = true; sound::play(v); s.log(format!("[{}] 无限道具 {}", kn(HK_INF_GOODS), onoff(v))); }
+        if hk[HK_TWIGGY] { s.twiggy_tear = !s.twiggy_tear; let v = s.twiggy_tear; s.dirty = true; sound::play(v); s.log(format!("[{}] 死亡不掉卢恩（细枝破露滴） {}", kn(HK_TWIGGY), onoff(v))); }
+        if hk[HK_FLY] { s.fly_mode = !s.fly_mode; let v = s.fly_mode; sound::play(v); s.log(format!("[{}] 飞行模式 {}", kn(HK_FLY), onoff(v))); }
         if hk[HK_DEFLECT] { s.deflect = !s.deflect; let v = s.deflect; s.dirty = true; sound::play(v); s.log(format!("[{}] 自动格挡 {}", kn(HK_DEFLECT), onoff(v))); }
         if hk[HK_CLEAR] {
             let res = match s.game.as_ref() {
@@ -170,11 +183,14 @@ fn worker(sh: Arc<Mutex<Shared>>) {
         }
         let (lock_hp, immune, god, deflect, cfg) = (s.lock_hp, s.immune, s.god, s.deflect, s.dcfg.clone());
         let (lock_fp, lock_st) = (s.lock_fp, s.lock_st);
-        let (inf_skill, auto_revive, inf_goods) = (s.inf_skill, s.auto_revive, s.inf_goods);
+        let (inf_skill, auto_revive, inf_goods, twiggy_tear) = (s.inf_skill, s.auto_revive, s.inf_goods, s.twiggy_tear);
+        let (fly_mode, fly_speed) = (s.fly_mode, s.fly_speed);
         let mut info = DeflectInfo { last_err: s.dinfo.last_err.clone(), ..DeflectInfo::default() };
         let mut deflect_err: Option<String> = None;
+        let mut fly_err: Option<String> = None;
         let mut revive_log: Option<&'static str> = None;
         let mut revive_cd: Option<f32> = None;
+        let mut cur_fly_y: Option<f32> = None;
         let mut lost = false;
         if let Some(g) = s.game.as_mut() {
             if !g.p.alive() { lost = true; } else {
@@ -185,6 +201,51 @@ fn worker(sh: Arc<Mutex<Shared>>) {
                 if immune { g.immune_tick(); }
                 if inf_skill { g.inf_skill_tick(); }
                 if inf_goods != was_goods { g.no_goods_consume(inf_goods); was_goods = inf_goods; } else if inf_goods { g.no_goods_consume(true); }
+
+                if twiggy_tear {
+                    let due = !was_twiggy || last_twiggy_chk.map_or(true, |t| t.elapsed() >= Duration::from_millis(250));
+                    if due && g.player().is_some() {
+                        g.maintain_twiggy_tear(true);
+                        was_twiggy = true;
+                        last_twiggy_chk = Some(Instant::now());
+                    }
+                } else if was_twiggy {
+                    g.maintain_twiggy_tear(false);
+                    was_twiggy = false;
+                    last_twiggy_chk = None;
+                }
+
+                if fly_mode {
+                    let cur_pl = g.player();
+                    if let Some(pl) = cur_pl {
+                        if !was_fly || last_fly_pl != Some(pl) {
+                            if let Some(pos) = g.chr_pos(pl) {
+                                fly_y = pos[1];
+                                match g.set_fly_mode(true, fly_y) {
+                                    Ok(()) => {
+                                        was_fly = true;
+                                        last_fly_pl = Some(pl);
+                                    }
+                                    Err(e) => {
+                                        fly_err = Some(e);
+                                    }
+                                }
+                            }
+                        } else {
+                            g.set_no_gravity(true);
+                            g.zero_in_air_timer();
+                            let step = fly_speed.clamp(2.0, 50.0) * 0.010;
+                            if fly_up_held { fly_y += step; }
+                            if fly_dn_held { fly_y -= step; }
+                            g.update_fly_y(fly_y);
+                        }
+                        if was_fly { cur_fly_y = Some(fly_y); }
+                    }
+                } else if was_fly {
+                    let _ = g.set_fly_mode(false, 0.0);
+                    was_fly = false;
+                    last_fly_pl = None;
+                }
 
                 if auto_revive {
                     was_revive = true;
@@ -249,11 +310,21 @@ fn worker(sh: Arc<Mutex<Shared>>) {
             was_god = false;
             was_goods = false;
             was_revive = false;
+            was_twiggy = false;
+            last_twiggy_chk = None;
+            was_fly = false;
+            last_fly_pl = None;
             downed_at = None;
             last_revive_try = None;
         }
         if let Some(msg) = revive_log { s.log(msg); }
         s.revive_countdown = revive_cd;
+        s.fly_y = cur_fly_y;
+        if let Some(e) = fly_err {
+            s.fly_mode = false;
+            s.fly_y = None;
+            s.log(format!("飞行模式失败：{e}"));
+        }
         if let Some(e) = deflect_err {
             s.deflect = false;
             info.last_err = Some(e.clone());
@@ -265,9 +336,14 @@ fn worker(sh: Arc<Mutex<Shared>>) {
             was_god = false;
             was_goods = false;
             was_revive = false;
+            was_twiggy = false;
+            last_twiggy_chk = None;
+            was_fly = false;
+            last_fly_pl = None;
             downed_at = None;
             last_revive_try = None;
             s.revive_countdown = None;
+            s.fly_y = None;
             info.hooked = false;
             s.log("游戏已退出，连接断开");
         }
@@ -364,8 +440,11 @@ struct App {
     tab: Tab,
     atk_mul: f32,
     def_mul: f32,
+    rune_mul: f32,
     atk_on: bool,
     def_on: bool,
+    rune_on: bool,
+    level_input: i32,
     remember: bool,
     last_saved: Option<config::SavedState>,
     binding_hotkey: Option<(usize, KeyCapture)>,
@@ -408,6 +487,7 @@ impl App {
             game: None, lock_hp: init.lock_hp, lock_fp: init.lock_fp, lock_st: init.lock_st,
             immune: init.immune, god: init.god,
             inf_skill: init.inf_skill, auto_revive: init.auto_revive, inf_goods: init.inf_goods,
+            twiggy_tear: init.twiggy_tear, fly_mode: false, fly_speed: init.fly_speed, fly_y: None,
             revive_countdown: None, deflect: init.deflect,
             dcfg: init.dcfg.clone(),
             dinfo: DeflectInfo::default(),
@@ -418,7 +498,9 @@ impl App {
         { let sh2 = sh.clone(); std::thread::spawn(move || worker(sh2)); }
         let mut app = App {
             sh, lists: load_lists(), bg: theme::Background::load(&cc.egui_ctx), tab: Tab::Common,
-            atk_mul: init.atk_mul, def_mul: init.def_mul, atk_on: init.atk_on, def_on: init.def_on,
+            atk_mul: init.atk_mul, def_mul: init.def_mul, rune_mul: init.rune_mul,
+            atk_on: init.atk_on, def_on: init.def_on, rune_on: init.rune_on,
+            level_input: init.level_input,
             remember: init.remember, last_saved: Some(init.for_persistence()),
             binding_hotkey: None,
             favorites, fav_ver: 1,
@@ -448,9 +530,11 @@ impl App {
             lock_hp: s.lock_hp, lock_fp: s.lock_fp, lock_st: s.lock_st,
             god: s.god, immune: s.immune,
             inf_skill: s.inf_skill, auto_revive: s.auto_revive, inf_goods: s.inf_goods,
+            twiggy_tear: s.twiggy_tear,
             deflect: s.deflect,
-            atk_mul: self.atk_mul, def_mul: self.def_mul,
-            atk_on: self.atk_on, def_on: self.def_on,
+            atk_mul: self.atk_mul, def_mul: self.def_mul, rune_mul: self.rune_mul,
+            atk_on: self.atk_on, def_on: self.def_on, rune_on: self.rune_on,
+            level_input: self.level_input, fly_speed: s.fly_speed,
             runes_input: self.runes_input, add_amount: self.add_amount,
             dcfg: s.dcfg.clone(),
             hotkeys: s.hotkeys,
@@ -536,6 +620,11 @@ impl App {
                 let m = self.def_mul;
                 let r = self.with_game(|g| g.atk_scale("npc", "AtkParam_Npc", 1.0 / m, false));
                 self.report(r, |n| format!("已恢复防御倍率 ÷{m}（{n} 行）"));
+            }
+            if self.rune_on {
+                let m = self.rune_mul;
+                let r = self.with_game(|g| g.set_rune_mul(true, m));
+                self.report(r, |_| format!("已恢复卢恩掉落倍率 ×{m}"));
             }
         }
     }
@@ -655,6 +744,8 @@ impl eframe::App for App {
         self.sync_config();
         if let Ok(mut s) = self.sh.lock() {
             s.deflect = false;
+            s.fly_mode = false;
+            s.twiggy_tear = false;
             if let Some(g) = s.game.as_mut() { g.restore_all(); g.p.free(g.scratch); }
         }
     }
@@ -765,6 +856,23 @@ impl App {
             toggle_hk(ui, &mut s.auto_revive, "倒地三秒复活", "单人/联机致命伤均进入倒地状态，3 秒后自动满血复活", hks[HK_REVIVE], HK_REVIVE, &mut self.binding_hotkey);
             toggle_hk(ui, &mut s.inf_goods, "无限道具", "圣杯瓶、投掷物、增益道具、复活护符等使用不消耗", hks[HK_INF_GOODS], HK_INF_GOODS, &mut self.binding_hotkey);
             toggle_hk(ui, &mut s.immune, "免疫异常", "毒 / 腐败 / 出血 / 死疫 / 冻伤 / 睡眠 / 发狂", hks[HK_IMMUNE], HK_IMMUNE, &mut self.binding_hotkey);
+            toggle_hk(ui, &mut s.twiggy_tear, "死亡不掉卢恩（细枝破露滴）", "附加「细枝破露滴」原生露滴效果与状态图标，死亡不掉卢恩与等级", hks[HK_TWIGGY], HK_TWIGGY, &mut self.binding_hotkey);
+            toggle_hk(ui, &mut s.fly_mode, "飞行模式", "无重力悬空（原生 WASD 水平移动），按住上升/下降热键自由升降", hks[HK_FLY], HK_FLY, &mut self.binding_hotkey);
+            ui.horizontal(|ui| {
+                ui.add_space(60.0);
+                ui.label(RichText::new("向上飞行").size(14.5).color(DIM));
+                hotkey_badge(ui, hks[HK_FLY_UP], HK_FLY_UP, &mut self.binding_hotkey);
+                ui.add_space(8.0);
+                ui.label(RichText::new("向下飞行").size(14.5).color(DIM));
+                hotkey_badge(ui, hks[HK_FLY_DOWN], HK_FLY_DOWN, &mut self.binding_hotkey);
+                ui.add_space(12.0);
+                ui.label(RichText::new("升降速度").size(14.5).color(DIM));
+                ui.add(egui::DragValue::new(&mut s.fly_speed).range(2.0..=50.0).speed(0.5).suffix(" m/s"));
+                if let Some(y) = s.fly_y {
+                    ui.add_space(10.0);
+                    ui.label(RichText::new(format!("● 高度 Y {y:.1}")).size(14.5).color(GOOD).monospace());
+                }
+            });
             if let Some(cd) = s.revive_countdown {
                 ui.label(RichText::new(format!("● 倒地中：{cd:.1} 秒后自动复活…")).size(18.0).strong().color(ORCHID));
             }
@@ -805,8 +913,46 @@ impl App {
             s.log("已恢复全部默认热键");
         }
         ui.add_space(10.0);
+        let mut want_level: Option<i32> = None;
+        card_tagged(ui, "02 · LEVEL", "快捷升级 / 等级设置", |ui| {
+            let cur_lv = self.with_game(|g| Ok(g.level())).ok().flatten();
+            ui.horizontal(|ui| {
+                ui.add_sized([120.0, 30.0], egui::Label::new(RichText::new("当前等级").color(DIM)));
+                let lv_txt = cur_lv.map_or("-".into(), |v| format!("Lv. {v}"));
+                ui.label(RichText::new(lv_txt).size(20.0).strong().color(ORCHID).monospace());
+                ui.add_space(14.0);
+                if chamfer_btn(ui, "-1 级", false, Vec2::new(66.0, 30.0)).clicked() {
+                    if let Some(c) = cur_lv { want_level = Some((c - 1).clamp(1, 15)); }
+                }
+                if chamfer_btn(ui, "+1 级", true, Vec2::new(66.0, 30.0)).clicked() {
+                    if let Some(c) = cur_lv { want_level = Some((c + 1).clamp(1, 15)); }
+                }
+                ui.add_space(8.0);
+                for preset in [5, 10, 12, 15] {
+                    let lbl = if preset == 15 { "Lv.15 满级".to_string() } else { format!("Lv.{preset}") };
+                    if chamfer_btn(ui, &lbl, preset == 15, Vec2::new(62.0, 30.0)).clicked() {
+                        want_level = Some(preset);
+                    }
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add_sized([120.0, 30.0], egui::Label::new(RichText::new("指定等级").color(DIM)));
+                ui.add(egui::DragValue::new(&mut self.level_input).range(1..=15).prefix("Lv. "));
+                if chamfer_btn(ui, "设为该等级", false, Vec2::new(106.0, 30.0)).clicked() {
+                    want_level = Some(self.level_input);
+                }
+            });
+            ui.label(RichText::new("调用游戏原生升级重算函数，同步刷新八维属性、血/蓝/精上限与装备补正并回满状态（1–15 级）。").color(MUTED).small());
+        });
+        if let Some(lv) = want_level {
+            self.level_input = lv;
+            let r = self.with_game(|g| g.set_level(lv));
+            sound::play(r.is_ok());
+            self.report(r, |v| format!("等级已设为 Lv.{v}（属性与血蓝精上限已同步更新）"));
+        }
+        ui.add_space(10.0);
         let mut do_clear = false;
-        card_tagged(ui, "02 · EXPEDITION", "局内快捷操作", |ui| {
+        card_tagged(ui, "03 · EXPEDITION", "局内快捷操作", |ui| {
             let (mode, clear_vk) = {
                 let s = self.sh.lock().unwrap();
                 (s.game.as_ref().and_then(|g| g.game_mode()), s.hotkeys[HK_CLEAR])
@@ -832,7 +978,7 @@ impl App {
             self.report(r, |m| m);
         }
         ui.add_space(10.0);
-        card_tagged(ui, "03 · MULTIPLIER", "攻击 / 防御倍率", |ui| {
+        card_tagged(ui, "04 · MULTIPLIER", "攻击 / 防御 / 卢恩倍率", |ui| {
             ui.horizontal(|ui| {
                 ui.add_sized([135.0, 30.0], egui::Label::new(RichText::new("攻击倍率  ×").color(DIM)));
                 ui.add(egui::DragValue::new(&mut self.atk_mul).range(0.1..=100.0).speed(0.1));
@@ -857,10 +1003,27 @@ impl App {
                 if chamfer_btn(ui, "还原", false, Vec2::new(68.0, 30.0)).clicked() { let _ = self.with_game(|g| { g.atk_restore("npc"); Ok(()) }); self.def_on = false; sound::play(false); self.sh.lock().unwrap().log("防御倍率已还原"); }
                 if self.def_on { ui.label(RichText::new("● 已生效").size(15.5).color(GOOD)); }
             });
-            ui.label(RichText::new("攻击倍率：你方攻击伤害 ×N　·　防御倍率：敌人攻击伤害 ÷N（关闭修改器自动还原）").color(MUTED).small());
+            ui.horizontal(|ui| {
+                ui.add_sized([135.0, 30.0], egui::Label::new(RichText::new("卢恩倍率  ×").color(DIM)));
+                ui.add(egui::DragValue::new(&mut self.rune_mul).range(0.1..=100.0).speed(0.1));
+                if chamfer_btn(ui, "应用", true, Vec2::new(68.0, 30.0)).clicked() {
+                    let m = self.rune_mul;
+                    let r = self.with_game(|g| g.set_rune_mul(true, m));
+                    if r.is_ok() { self.rune_on = true; sound::play(true); }
+                    self.report(r, |_| format!("卢恩掉落倍率 ×{m} 已应用"));
+                }
+                if chamfer_btn(ui, "还原", false, Vec2::new(68.0, 30.0)).clicked() {
+                    let _ = self.with_game(|g| g.set_rune_mul(false, 1.0));
+                    self.rune_on = false;
+                    sound::play(false);
+                    self.sh.lock().unwrap().log("卢恩掉落倍率已还原");
+                }
+                if self.rune_on { ui.label(RichText::new("● 已生效").size(15.5).color(GOOD)); }
+            });
+            ui.label(RichText::new("攻击：你方伤害 ×N　·　防御：敌方伤害 ÷N　·　卢恩：击杀/掉落获取卢恩 ×N（不影响消费与手动加卢恩，关闭自动还原）").color(MUTED).small());
         });
         ui.add_space(10.0);
-        card_tagged(ui, "04 · CURRENCY", "卢恩 / 暗痕 / 君王印记", |ui| {
+        card_tagged(ui, "05 · CURRENCY", "卢恩 / 暗痕 / 君王印记", |ui| {
             let cur = self.with_game(|g| Ok(g.runes())).ok().flatten();
             ui.horizontal(|ui| {
                 ui.add_sized([135.0, 30.0], egui::Label::new(RichText::new("当前卢恩").color(DIM)));
@@ -1053,9 +1216,9 @@ impl App {
             for t in [
                 "1. 先用 HajimiMod 启动游戏，进圆桌厅后打开本程序（或点右上角「重新连接」）。",
                 "2. 物品列表包含 HajimiMod（NRCombo 2.8.1）新增的武器、护符、道具、遗物和遗物词条；不开 MOD 时这些无效。",
-                "3. 热键：支持点击右侧按键徽章自定义任意键盘/鼠标侧键（Esc 取消，Delete 清除），默认 F1 锁血、F2 无敌、F4 自动格挡、F5 锁蓝、F6 锁绿、F7 无限大招/技艺、F8 倒地三秒复活、F9 无限道具、F10 免疫异常（开启叮、关闭咚）。",
-                "4. 局内一键通关：可在出击第 1/2/3 天局内一键完成讨伐并进入胜利结算；物品 / 装备页支持点 ☆ 收藏常用武器、护符与道具，并按「只看收藏」快速筛选。",
-                "5. 自定义热键与物品收藏始终自动保存在 Jimi_killer.json；开启「记住上次状态」后还会保存开关、倍率与弹刀参数。关闭本程序会自动还原倍率、无敌、无限道具、复活状态与受击 Hook。",
+                "3. 热键：支持点击右侧按键徽章自定义任意键盘/组合键/鼠标侧键（Esc 取消，Delete 清除），默认 F1 锁血、F2 无敌、F4 自动格挡、F5 锁蓝、F6 锁绿、F7 无限大招/技艺、F8 倒地三秒复活、F9 无限道具、F10 免疫异常、Alt+6 飞行模式、Alt+7 向上飞行、Alt+8 向下飞行（数字键兼容主键盘与小键盘）。",
+                "4. 新增快捷升级（1–15 级原生属性重算）、卢恩掉落倍率、死亡不掉卢恩（细枝破露滴原生露滴与图标）、局内一键通关与物品/装备收藏。",
+                "5. 自定义热键与物品收藏始终自动保存在 Jimi_killer.json；开启「记住上次状态」后还会保存开关、倍率与弹刀参数。关闭本程序会自动还原倍率、无敌、无限道具、细枝破露滴、复活状态、飞行与受击 Hook。",
                 "仅限离线游玩，不要用于正版联机。",
             ] { ui.label(RichText::new(t).size(16.5).color(TEXT)); }
         });
@@ -1065,7 +1228,7 @@ impl App {
             card_tagged(ui, "SIGNATURES", "特征码地址", |ui| {
                 ui.label(RichText::new(format!("模块基址 0x{:X}", g.p.base)).monospace().color(ORCHID));
                 let b = g.b;
-                for (n, v) in [("WorldChrMan", b.world_chr_man), ("GameDataMan", b.game_data_man), ("SoloParamRepository", b.solo_param), ("CSGaitem", b.cs_gaitem), ("MapItemMan", b.map_item_man), ("TlsDefaultCtx", b.tls_ctx), ("TlsMainObj", b.tls_main_obj), ("TlsIndex", b.tls_index), ("ItemInject", b.item_inject), ("Relic1", b.relic1), ("Relic2", b.relic2), ("Relic3", b.relic3), ("AddRunes", b.soul), ("AddMurk", b.murk), ("AddSigil", b.sigil), ("GuardCheck", b.guard_check), ("AddSpEffect", b.add_sp_effect), ("RemoveSpEffect", b.remove_sp_effect), ("EventFlag", b.event_flag), ("SetEventFlag", b.set_event_flag), ("GameFlowMan", b.game_flow_man)] {
+                for (n, v) in [("WorldChrMan", b.world_chr_man), ("GameDataMan", b.game_data_man), ("SoloParamRepository", b.solo_param), ("CSGaitem", b.cs_gaitem), ("MapItemMan", b.map_item_man), ("TlsDefaultCtx", b.tls_ctx), ("TlsMainObj", b.tls_main_obj), ("TlsIndex", b.tls_index), ("ItemInject", b.item_inject), ("Relic1", b.relic1), ("Relic2", b.relic2), ("Relic3", b.relic3), ("AddRunes", b.soul), ("AddMurk", b.murk), ("AddSigil", b.sigil), ("GuardCheck", b.guard_check), ("AddSpEffect", b.add_sp_effect), ("RemoveSpEffect", b.remove_sp_effect), ("EventFlag", b.event_flag), ("SetEventFlag", b.set_event_flag), ("GameFlowMan", b.game_flow_man), ("SetLevel", b.set_level), ("SyncLevel", b.sync_level), ("UpdateEquip", b.update_equip), ("SyncChrStats", b.sync_chr_stats), ("PhysicsWrite", b.phys_write)] {
                     ui.label(RichText::new(format!("{n:<20} {}", if v == 0 { "未找到".to_string() } else { format!("nightreign.exe+{:X}", v - g.p.base) })).monospace().color(DIM));
                 }
             });

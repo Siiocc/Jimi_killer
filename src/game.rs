@@ -9,6 +9,10 @@ const CHRSET_COUNT: usize = 0x16438;
 const CHRSET_ARRAY: usize = 0x16440;
 const DEFLECT_STATE_OFF: usize = 0x2000;
 const DEFLECT_CODE_OFF: usize = 0x2010;
+const RUNE_STATE_OFF: usize = 0x2400;
+const RUNE_CODE_OFF: usize = 0x2410;
+const FLY_STATE_OFF: usize = 0x2600;
+const FLY_CODE_OFF: usize = 0x2610;
 /// Canonical 14 bytes at CSChrDamageModule::CalcGuardAndDamage + 0x215 (RVA 0x43a095):
 ///   mov rax, [rbp-0x30]; test byte ptr [rax+0x58], 0x20; je +0x124
 const ORIG_GUARD_CHECK_BYTES: [u8; 14] = [
@@ -16,6 +20,19 @@ const ORIG_GUARD_CHECK_BYTES: [u8; 14] = [
     0xF6, 0x40, 0x58, 0x20,
     0x0F, 0x84, 0x24, 0x01, 0x00, 0x00,
 ];
+/// Canonical 16 bytes at PlayerGameData::AddRunes (RVA 0x2098c0)
+const ORIG_ADD_RUNES_BYTES: [u8; 16] = [
+    0x48, 0x89, 0x5C, 0x24, 0x08, 0x57, 0x48, 0x83,
+    0xEC, 0x20, 0x8B, 0x79, 0x6C, 0x48, 0x8B, 0xD9,
+];
+/// Canonical 16 bytes at CSChrPhysicsModule position writeback (RVA 0x470933)
+const ORIG_PHYS_WRITE_BYTES: [u8; 16] = [
+    0xF3, 0x0F, 0x11, 0x73, 0x70,
+    0xF3, 0x0F, 0x11, 0x7B, 0x74,
+    0xF3, 0x44, 0x0F, 0x11, 0x43, 0x78,
+];
+/// Native Nightreign Twiggy Cracked Tear (细枝破露滴) SpEffect ID — prevents rune/level loss on death with genuine HUD icon.
+pub const TWIGGY_TEAR_SPEFFECT: i32 = 511_019;
 
 #[derive(Default, Clone, Copy)]
 pub struct Bases {
@@ -40,19 +57,28 @@ pub struct Bases {
     pub event_flag: usize,
     pub set_event_flag: usize,
     pub game_flow_man: usize,
+    pub set_level: usize,
+    pub sync_level: usize,
+    pub update_equip: usize,
+    pub sync_chr_stats: usize,
+    pub phys_write: usize,
 }
 
 pub struct Game {
     pub p: Process,
     pub b: Bases,
     pub missing: Vec<&'static str>,
-    /// 0x3000 bytes RWX in the game:
-    /// [0..0x800) item/soul/relic stubs, 0x800 SpEffect stub, 0x1000 item buf, 0x1400 relic buf,
-    /// 0x2000 auto-deflect state, 0x2010 auto-deflect trampoline
+    /// 0x4000 bytes RWX in the game:
+    /// [0..0x800) item/soul/relic stubs, 0x800 SpEffect stub, 0x900 EventFlag/SetLevel stub,
+    /// 0x1000 item buf, 0x1400 relic buf,
+    /// 0x2000 auto-deflect, 0x2400 rune-mul hook, 0x2600 fly-mode hook
     pub scratch: usize,
     tls_set: usize,
     atk_backup: HashMap<&'static str, Vec<(usize, Vec<u8>, Vec<u8>)>>,
     deflect_hooked: bool,
+    rune_hooked: bool,
+    fly_hooked: bool,
+    twiggy_active: bool,
     revive_added_102120: bool,
     revive_armed: bool,
 }
@@ -80,6 +106,11 @@ pub const SIGS: &[(&str, &str, isize, Option<(usize, usize)>)] = &[
     ("EventFlag", "48 8B 1D ? ? ? ? 49 8B F0 48 8B F9", 0, Some((3, 7))),
     ("SetEventFlag", "48 89 5C 24 08 44 8B 49 1C 44", 0, None),
     ("GameFlowMan", "48 8B 05 ? ? ? ? C6 80 F1 0A 00 00 01 C3", 0, Some((3, 7))),
+    ("SetLevel", "44 3B F3 74 2E 8B D3 48 8B CE E8 ? ? ? ? 48 8B CE E8 ? ? ? ? 48 8B CE E8 ? ? ? ? 48 8B CE E8 ? ? ? ?", 0x0A, Some((1, 5))),
+    ("SyncLevel", "44 3B F3 74 2E 8B D3 48 8B CE E8 ? ? ? ? 48 8B CE E8 ? ? ? ? 48 8B CE E8 ? ? ? ? 48 8B CE E8 ? ? ? ?", 0x12, Some((1, 5))),
+    ("UpdateEquip", "44 3B F3 74 2E 8B D3 48 8B CE E8 ? ? ? ? 48 8B CE E8 ? ? ? ? 48 8B CE E8 ? ? ? ? 48 8B CE E8 ? ? ? ?", 0x1A, Some((1, 5))),
+    ("SyncChrStats", "44 3B F3 74 2E 8B D3 48 8B CE E8 ? ? ? ? 48 8B CE E8 ? ? ? ? 48 8B CE E8 ? ? ? ? 48 8B CE E8 ? ? ? ?", 0x22, Some((1, 5))),
+    ("PhysicsWrite", "F3 0F 11 73 70 F3 0F 11 7B 74 F3 44 0F 11 43 78", 0, None),
 ];
 
 pub fn resolve(scan: impl Fn(&str) -> Option<usize>, read_i32: impl Fn(usize) -> Option<i32>) -> (Bases, Vec<&'static str>) {
@@ -100,7 +131,9 @@ pub fn resolve(scan: impl Fn(&str) -> Option<usize>, read_i32: impl Fn(usize) ->
             "AddSigil" => &mut b.sigil, "GuardCheck" => &mut b.guard_check,
             "AddSpEffect" => &mut b.add_sp_effect, "RemoveSpEffect" => &mut b.remove_sp_effect,
             "EventFlag" => &mut b.event_flag, "SetEventFlag" => &mut b.set_event_flag,
-            _ => &mut b.game_flow_man,
+            "GameFlowMan" => &mut b.game_flow_man, "SetLevel" => &mut b.set_level,
+            "SyncLevel" => &mut b.sync_level, "UpdateEquip" => &mut b.update_equip,
+            "SyncChrStats" => &mut b.sync_chr_stats, _ => &mut b.phys_write,
         };
         *slot = v;
     }
@@ -117,12 +150,15 @@ impl Game {
             secs.iter().find_map(|(base, buf)| pt.find(buf).map(|o| base + o))
         };
         let (b, missing) = resolve(|pat| scan(pat), |a| p.r::<i32>(a));
-        let scratch = p.alloc(0x3000).ok_or("在游戏里分配内存失败")?;
+        let scratch = p.alloc(0x4000).ok_or("在游戏里分配内存失败")?;
         Ok(Game {
             p, b, missing, scratch,
             tls_set: kernel_proc("kernel32.dll", "TlsSetValue"),
             atk_backup: HashMap::new(),
             deflect_hooked: false,
+            rune_hooked: false,
+            fly_hooked: false,
+            twiggy_active: false,
             revive_added_102120: false,
             revive_armed: false,
         })
@@ -281,16 +317,178 @@ impl Game {
         }
     }
 
+    /// Maintain genuine Twiggy Cracked Tear (细枝破露滴, SpEffect 511019) buff with its native HUD icon.
+    pub fn maintain_twiggy_tear(&mut self, on: bool) {
+        if on {
+            if !self.has_sp_effect(TWIGGY_TEAR_SPEFFECT) {
+                if self.add_sp_effect(TWIGGY_TEAR_SPEFFECT) {
+                    self.twiggy_active = true;
+                }
+            } else {
+                self.twiggy_active = true;
+            }
+        } else if self.twiggy_active || self.has_sp_effect(TWIGGY_TEAR_SPEFFECT) {
+            self.remove_sp_effect(TWIGGY_TEAR_SPEFFECT);
+            self.twiggy_active = false;
+        }
+    }
+
+    // ---------- level & currency ----------
     fn pgd(&self) -> Option<usize> { self.p.ptr(self.b.game_data_man).and_then(|g| self.p.ptr(g + 8)) }
+    pub fn level(&self) -> Option<i32> { self.p.r(self.pgd()? + 0x68) }
+    pub fn set_level(&self, target: i32) -> Result<i32, String> {
+        if !self.has(&["SetLevel", "SyncLevel", "UpdateEquip", "SyncChrStats", "TlsIndex", "TlsDefaultCtx"]) {
+            return Err("修改等级所需特征码缺失".into());
+        }
+        let pgd = self.pgd().ok_or("还没进入游戏（读不到角色数据）")?;
+        if self.player().is_none() { return Err("还没进入地图".into()); }
+        let lv = target.clamp(1, 15);
+        let stub = self.scratch + 0x900;
+        let code = Asm::set_level(
+            self.tls_set,
+            self.b.tls_index,
+            self.tls_ctx_val(),
+            pgd,
+            lv as u32,
+            self.b.set_level,
+            self.b.sync_level,
+            self.b.update_equip,
+            self.b.sync_chr_stats,
+        );
+        if !self.p.write_bytes(stub, &code) { return Err("写入升级调用代码失败".into()); }
+        self.p.flush_icache(stub, code.len());
+        if !self.p.run(stub, 0, 3000) { return Err("远程调用修改等级失败".into()); }
+        // Clear level-down penalty flag & top up newly scaled HP/FP/Stamina
+        if let Some(flags) = self.p.r::<u8>(pgd + 0xDB) {
+            if flags & 1 != 0 { self.p.w(pgd + 0xDB, flags & !1); }
+        }
+        self.fill_hp();
+        self.fill_fp();
+        self.fill_stamina();
+        Ok(lv)
+    }
+
     pub fn runes(&self) -> Option<i32> { self.p.r(self.pgd()? + 0x6C) }
     pub fn set_runes(&self, v: i32) -> bool { self.pgd().map_or(false, |g| self.p.w(g + 0x6C, v)) }
     pub fn add_currency(&self, which: usize, amount: i32) -> Result<(), String> {
         let f = [self.b.soul, self.b.murk, self.b.sigil][which];
         if f == 0 { return Err("该功能的特征码没找到".into()); }
         let pgd = self.pgd().ok_or("还没进入游戏（读不到角色数据）")?;
+        // Bypass rune drop multiplier during trainer's own manual rune grant
+        if which == 0 && self.rune_hooked {
+            self.p.w(self.scratch + RUNE_STATE_OFF + 1, 1u8);
+        }
         let code = Asm::add_soul(pgd, amount, f);
         self.p.write_bytes(self.scratch, &code);
-        if self.p.run(self.scratch, 0, 3000) { Ok(()) } else { Err("远程调用失败".into()) }
+        self.p.flush_icache(self.scratch, code.len());
+        let ok = self.p.run(self.scratch, 0, 3000);
+        if which == 0 && self.rune_hooked {
+            self.p.w(self.scratch + RUNE_STATE_OFF + 1, 0u8);
+        }
+        if ok { Ok(()) } else { Err("远程调用失败".into()) }
+    }
+
+    // ---------- rune drop multiplier hook (AddRunes 0x2098c0) ----------
+    pub fn set_rune_mul(&mut self, on: bool, mul: f32) -> Result<(), String> {
+        let state = self.scratch + RUNE_STATE_OFF;
+        if on {
+            if !self.has(&["AddRunes"]) {
+                return Err("卢恩掉落倍率所需特征码缺失（AddRunes）".into());
+            }
+            let mul = mul.clamp(0.1, 100.0);
+            if !self.rune_hooked {
+                let code_addr = self.scratch + RUNE_CODE_OFF;
+                let mut init = [0u8; 8];
+                init[0] = 1;
+                init[4..8].copy_from_slice(&mul.to_le_bytes());
+                if !self.p.write_bytes(state, &init) { return Err("写入卢恩倍率状态失败".into()); }
+                let tr = Asm::rune_mul_trampoline(state, self.b.soul);
+                if !self.p.write_bytes(code_addr, &tr) { return Err("写入卢恩倍率跳板失败".into()); }
+                self.p.flush_icache(code_addr, tr.len());
+                let mut patch = [0x90u8; 16];
+                patch[..14].copy_from_slice(&Asm::jmp_abs_14(code_addr));
+                if !self.p.patch_code(self.b.soul, &patch) { return Err("注入卢恩倍率 Hook 失败".into()); }
+                self.rune_hooked = true;
+            } else {
+                self.p.w(state + 4, mul);
+                self.p.w(state, 1u8);
+            }
+        } else {
+            let _ = self.p.w(state, 0u8);
+            if self.rune_hooked && self.b.soul != 0 {
+                if self.p.patch_code(self.b.soul, &ORIG_ADD_RUNES_BYTES) {
+                    self.rune_hooked = false;
+                } else {
+                    return Err("还原卢恩倍率 Hook 失败".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    // ---------- fly mode hook (PhysicsWrite 0x470933 + NoGravity + zero inAirTimer) ----------
+    pub fn set_no_gravity(&self, on: bool) {
+        let Some(pl) = self.player() else { return };
+        if let Some(v) = self.p.r::<u8>(pl + 0x1F2) {
+            let nv = if on { v | 0x20 } else { v & !0x20 };
+            if nv != v { self.p.w(pl + 0x1F2, nv); }
+        }
+        if let Some(ph) = self.module(pl, 0x68) {
+            self.p.w(ph + 0x1E6, on as u8);
+        }
+    }
+
+    pub fn zero_in_air_timer(&self) {
+        let Some(pl) = self.player() else { return };
+        if let Some(fm) = self.module(pl, 0x70) {
+            self.p.w(fm + 0x18, 0.0f32);
+        }
+    }
+
+    pub fn set_fly_mode(&mut self, on: bool, target_y: f32) -> Result<(), String> {
+        let state = self.scratch + FLY_STATE_OFF;
+        if on {
+            if !self.has(&["PhysicsWrite", "WorldChrMan"]) {
+                return Err("飞行模式所需特征码缺失（PhysicsWrite / WorldChrMan）".into());
+            }
+            if !self.fly_hooked {
+                let code_addr = self.scratch + FLY_CODE_OFF;
+                let mut init = [0u8; 8];
+                init[0] = 1;
+                init[4..8].copy_from_slice(&target_y.to_le_bytes());
+                if !self.p.write_bytes(state, &init) { return Err("写入飞行状态失败".into()); }
+                let tr = Asm::fly_trampoline(state, self.b.world_chr_man, MAIN_PLAYER as u32, self.b.phys_write);
+                if !self.p.write_bytes(code_addr, &tr) { return Err("写入飞行跳板失败".into()); }
+                self.p.flush_icache(code_addr, tr.len());
+                let mut patch = [0x90u8; 16];
+                patch[..14].copy_from_slice(&Asm::jmp_abs_14(code_addr));
+                if !self.p.patch_code(self.b.phys_write, &patch) { return Err("注入飞行模式 Hook 失败".into()); }
+                self.fly_hooked = true;
+            } else {
+                self.p.w(state + 4, target_y);
+                self.p.w(state, 1u8);
+            }
+            self.set_no_gravity(true);
+            self.zero_in_air_timer();
+        } else {
+            let _ = self.p.w(state, 0u8);
+            self.set_no_gravity(false);
+            self.zero_in_air_timer();
+            if self.fly_hooked && self.b.phys_write != 0 {
+                if self.p.patch_code(self.b.phys_write, &ORIG_PHYS_WRITE_BYTES) {
+                    self.fly_hooked = false;
+                } else {
+                    return Err("还原飞行模式 Hook 失败".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn update_fly_y(&self, target_y: f32) {
+        if self.fly_hooked {
+            self.p.w(self.scratch + FLY_STATE_OFF + 4, target_y);
+        }
     }
 
     // ---------- expedition clear (EventFlag + MoveMapStep RequestGameClear) ----------
@@ -466,11 +664,14 @@ impl Game {
     pub fn reset_deflect_count(&self) { let _ = self.p.w(self.scratch + DEFLECT_STATE_OFF + 4, 0u32); }
 
     pub fn restore_all(&mut self) {
-        let was_hooked = self.deflect_hooked;
+        let any_hook = self.deflect_hooked || self.rune_hooked || self.fly_hooked;
         let _ = self.set_auto_deflect(false, false);
-        if was_hooked {
+        let _ = self.set_rune_mul(false, 1.0);
+        let _ = self.set_fly_mode(false, 0.0);
+        if any_hook {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+        self.maintain_twiggy_tear(false);
         self.disarm_auto_revive();
         self.no_goods_consume(false);
         self.atk_restore("pc");
@@ -664,7 +865,9 @@ mod tests {
             (b.map_item_man, 0x3c10b68), (b.tls_ctx, 0x4683528), (b.tls_main_obj, 0x3c1f880), (b.tls_index, 0x4683530), (b.item_inject, 0x57ca60),
             (b.relic1, 0x69fed0), (b.relic2, 0x1f0160), (b.relic3, 0x8b9bc0), (b.soul, 0x2098c0), (b.murk, 0x209730), (b.sigil, 0x209970),
             (b.guard_check, 0x43a095), (b.add_sp_effect, 0x3c7fd0), (b.remove_sp_effect, 0x504e80),
-            (b.event_flag, 0x3c115a8), (b.set_event_flag, 0x60d330), (b.game_flow_man, 0x3c13258)];
+            (b.event_flag, 0x3c115a8), (b.set_event_flag, 0x60d330), (b.game_flow_man, 0x3c13258),
+            (b.set_level, 0x209e20), (b.sync_level, 0x209ef0), (b.update_equip, 0x20e170),
+            (b.sync_chr_stats, 0x20dcd0), (b.phys_write, 0x470933)];
         for (got, exp) in want { assert_eq!(got, exp, "got {got:#x} want {exp:#x}"); }
         assert!(missing.is_empty());
     }
@@ -693,7 +896,9 @@ mod tests {
             (b.relic1 - base, 0x69fed0), (b.relic2 - base, 0x1f0160), (b.relic3 - base, 0x8b9bc0), (b.soul - base, 0x2098c0),
             (b.murk - base, 0x209730), (b.sigil - base, 0x209970), (b.guard_check - base, 0x43a095),
             (b.add_sp_effect - base, 0x3c7fd0), (b.remove_sp_effect - base, 0x504e80),
-            (b.event_flag - base, 0x3c115a8), (b.set_event_flag - base, 0x60d330), (b.game_flow_man - base, 0x3c13258)];
+            (b.event_flag - base, 0x3c115a8), (b.set_event_flag - base, 0x60d330), (b.game_flow_man - base, 0x3c13258),
+            (b.set_level - base, 0x209e20), (b.sync_level - base, 0x209ef0), (b.update_equip - base, 0x20e170),
+            (b.sync_chr_stats - base, 0x20dcd0), (b.phys_write - base, 0x470933)];
         for (got, exp) in want { assert_eq!(got, exp, "live RVA got {got:#x} want {exp:#x}"); }
     }
 
