@@ -1,0 +1,402 @@
+//! Nightreign 1.03.3 (+HajimiMod) addresses and features. Offsets mirror the adapted Hexinton CT.
+use crate::asm::Asm;
+use crate::mem::{kernel_proc, Pattern, Process};
+use std::collections::HashMap;
+
+pub const EXE: &str = "nightreign.exe";
+const MAIN_PLAYER: usize = 0x174E8;
+const CHRSET_COUNT: usize = 0x16438;
+const CHRSET_ARRAY: usize = 0x16440;
+
+#[derive(Default, Clone, Copy)]
+pub struct Bases {
+    pub world_chr_man: usize,
+    pub game_data_man: usize,
+    pub solo_param: usize,
+    pub cs_gaitem: usize,
+    pub map_item_man: usize,
+    pub tls_ctx: usize,
+    pub tls_index: usize,
+    pub item_inject: usize,
+    pub relic1: usize,
+    pub relic2: usize,
+    pub relic3: usize,
+    pub soul: usize,
+    pub murk: usize,
+    pub sigil: usize,
+}
+
+pub struct Game {
+    pub p: Process,
+    pub b: Bases,
+    pub missing: Vec<&'static str>,
+    pub scratch: usize, // 0x3000 bytes RWX in the game: [0..0x800) code, 0x1000 item buf, 0x1400 relic buf
+    tls_set: usize,
+    atk_backup: HashMap<&'static str, Vec<(usize, Vec<u8>, Vec<u8>)>>,
+    pub immune_backup: Option<(usize, [i32; 7])>,
+}
+
+/// (name, pattern, add to match, Some((disp offset, instruction length)) for rip-relative globals)
+pub const SIGS: &[(&str, &str, isize, Option<(usize, usize)>)] = &[
+    ("WorldChrMan", "48 8B 05 ???????? 0F 28 F1 48 85 C0", 0, Some((3, 7))),
+    ("GameDataMan", "48 8B 0D ???????? F3 48 0F 2C C0", 0, Some((3, 7))),
+    ("SoloParamRepository", "48 8B ? ? ? ? ? 48 85 ? 75 ? 48 8D ? ? ? ? ? E8 ? ? ? ? 4C 8B ? 4C 8D ? ? ? ? ? BA ? ? ? ? 48 8D ? ? ? ? ? E8 ? ? ? ? 48 8B ? ? ? ? ? 45 33 ? 41 8D ? ? E8 ? ? ? ? 48 85 ? 0F 84 ? ? ? ? 48 8B ? ? ? ? ? 48 8B ? ? ? ? ? 48 8D ? ? ? ? ? 48 89 ? ? 48 89", 0, Some((3, 7))),
+    ("CSGaitem", "48 8D 44 24 40 48 89 44 24 50 8B 02 89 44 24 40 48 8B 0D ?? ?? ?? ?? 48 85 C9", 0x10, Some((3, 7))),
+    ("MapItemMan", "48 8b c8 e8 ?? ?? ?? ?? 0f 28 00 66 0f 7f 44 24 50", 0x11, Some((3, 7))),
+    ("TlsDefaultCtx", "8B 13 48 85 C0 48 0F 44 05 ?? ?? ?? ?? 48 8B 48 58", 5, Some((4, 8))),
+    ("TlsIndex", "8D 41 0F 03 C2 83 E0 F0 41 89 00 8B 0D", 0xB, Some((2, 6))),
+    ("ItemInject", "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8d 6c 24 f9 48 81 ec e8 00 00 00 48 8b 05 ?? ?? ?? ?? 48 33 c4 48 89 45 ef 4c 89 4c 24 60", 0, None),
+    ("Relic1", "45 0F B6 E1 4D 8B F0 48 8B DA 48 8B F1 33 FF", -0x1E, None),
+    ("Relic2", "45 0F B6 F1 45 8B F8 4C 8B E2 48 8B D9 33 F6", -0x24, None),
+    ("Relic3", "48 89 5C 24 18 48 89 74 24 20 55 57 41 56 48 8D AC 24 ?? ?? ?? ?? 48 81 EC ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 ?? ?? ?? ?? 8B F2 48 8B F9 48 89 4C 24 ?? 33 DB", 0, None),
+    ("AddRunes", "?? 8b d9 ?? 8d 04 17", -0xD, None),
+    ("AddMurk", "?? 8b 81 d0 00 00 00 ?? 8b d1 b9", 0, None),
+    ("AddSigil", "?? 8b 41 5c ?? 8b d1", 0, None),
+];
+
+pub fn resolve(scan: impl Fn(&str) -> Option<usize>, read_i32: impl Fn(usize) -> Option<i32>) -> (Bases, Vec<&'static str>) {
+    let mut b = Bases::default();
+    let mut missing = vec![];
+    for (name, pat, add, rip) in SIGS {
+        let v = scan(pat).map(|a| (a as isize + add) as usize).and_then(|a| match rip {
+            None => Some(a),
+            Some((d, len)) => read_i32(a + d).map(|disp| (a as i64 + *len as i64 + disp as i64) as usize),
+        });
+        let Some(v) = v else { missing.push(*name); continue };
+        let slot = match *name {
+            "WorldChrMan" => &mut b.world_chr_man, "GameDataMan" => &mut b.game_data_man,
+            "SoloParamRepository" => &mut b.solo_param, "CSGaitem" => &mut b.cs_gaitem,
+            "MapItemMan" => &mut b.map_item_man, "TlsDefaultCtx" => &mut b.tls_ctx, "TlsIndex" => &mut b.tls_index,
+            "ItemInject" => &mut b.item_inject, "Relic1" => &mut b.relic1, "Relic2" => &mut b.relic2,
+            "Relic3" => &mut b.relic3, "AddRunes" => &mut b.soul, "AddMurk" => &mut b.murk, _ => &mut b.sigil,
+        };
+        *slot = v;
+    }
+    (b, missing)
+}
+
+impl Game {
+    pub fn attach() -> Result<Game, String> {
+        let p = Process::open(EXE)?;
+        let secs = p.exec_sections();
+        if secs.is_empty() { return Err("读取游戏代码段失败".into()); }
+        let scan = |pat: &str| -> Option<usize> {
+            let pt = Pattern::new(pat);
+            secs.iter().find_map(|(base, buf)| pt.find(buf).map(|o| base + o))
+        };
+        let (b, missing) = resolve(|pat| scan(pat), |a| p.r::<i32>(a));
+        let scratch = p.alloc(0x3000).ok_or("在游戏里分配内存失败")?;
+        Ok(Game {
+            p, b, missing, scratch,
+            tls_set: kernel_proc("kernel32.dll", "TlsSetValue"),
+            atk_backup: HashMap::new(),
+            immune_backup: None,
+        })
+    }
+
+    pub fn has(&self, names: &[&str]) -> bool { names.iter().all(|n| !self.missing.contains(n)) }
+
+    // ---------- player ----------
+    pub fn player(&self) -> Option<usize> { self.p.ptr(self.b.world_chr_man).and_then(|w| self.p.ptr(w + MAIN_PLAYER)) }
+    fn module(&self, chr: usize, idx_off: usize) -> Option<usize> { self.p.ptr(chr + 0x1B8).and_then(|m| self.p.ptr(m + idx_off)) }
+    pub fn data_mod(&self) -> Option<usize> { self.module(self.player()?, 0) }
+    pub fn hp(&self) -> Option<(i32, i32)> {
+        let d = self.data_mod()?;
+        Some((self.p.r(d + 0x140)?, self.p.r(d + 0x144)?))
+    }
+    pub fn set_hp(&self, v: i32) { if let Some(d) = self.data_mod() { self.p.w(d + 0x140, v); } }
+    /// FP (+150/154) and stamina (+15C/160): keep current = max
+    pub fn fill_fp(&self) { self.fill_pair(0x150, 0x154); }
+    pub fn fill_stamina(&self) { self.fill_pair(0x15C, 0x160); }
+    fn fill_pair(&self, cur: usize, max: usize) {
+        if let Some(d) = self.data_mod() {
+            if let (Some(c), Some(m)) = (self.p.r::<i32>(d + cur), self.p.r::<i32>(d + max)) {
+                if m > 0 && c != m { self.p.w(d + cur, m); }
+            }
+        }
+    }
+    pub fn fp_st(&self) -> Option<(i32, i32, i32, i32)> {
+        let d = self.data_mod()?;
+        Some((self.p.r(d + 0x150)?, self.p.r(d + 0x154)?, self.p.r(d + 0x15C)?, self.p.r(d + 0x160)?))
+    }
+    pub fn fill_hp(&self) { if let Some((_, m)) = self.hp() { if m > 0 { self.set_hp(m); } } }
+    pub fn set_flag_bit(&self, off: usize, bit: u8, on: bool) {
+        if let Some(d) = self.data_mod() {
+            if let Some(v) = self.p.r::<u8>(d + off) {
+                let nv = if on { v | (1 << bit) } else { v & !(1 << bit) };
+                if nv != v { self.p.w(d + off, nv); }
+            }
+        }
+    }
+    pub fn no_damage(&self, on: bool) { self.set_flag_bit(0x189, 3, on); }
+
+    fn pgd(&self) -> Option<usize> { self.p.ptr(self.b.game_data_man).and_then(|g| self.p.ptr(g + 8)) }
+    pub fn runes(&self) -> Option<i32> { self.p.r(self.pgd()? + 0x6C) }
+    pub fn set_runes(&self, v: i32) -> bool { self.pgd().map_or(false, |g| self.p.w(g + 0x6C, v)) }
+    pub fn add_currency(&self, which: usize, amount: i32) -> Result<(), String> {
+        let f = [self.b.soul, self.b.murk, self.b.sigil][which];
+        if f == 0 { return Err("该功能的特征码没找到".into()); }
+        let pgd = self.pgd().ok_or("还没进入游戏（读不到角色数据）")?;
+        let code = Asm::add_soul(pgd, amount, f);
+        self.p.write_bytes(self.scratch, &code);
+        if self.p.run(self.scratch, 0, 3000) { Ok(()) } else { Err("远程调用失败".into()) }
+    }
+
+    // ---------- status immunity ----------
+    pub fn immune_tick(&mut self) {
+        let Some(pl) = self.player() else { return };
+        let Some(m) = self.module(pl, 0x20) else { return };
+        if self.immune_backup.map_or(true, |(a, _)| a != m) {
+            let mut bk = [0i32; 7];
+            for (i, v) in bk.iter_mut().enumerate() { *v = self.p.r(m + 0x2C + i * 4).unwrap_or(0); }
+            self.immune_backup = Some((m, bk));
+        }
+        for i in 0..7 {
+            self.p.w(m + 0x2C + i * 4, 999_999i32);
+            self.p.w(m + 0x10 + i * 4, 999_999i32);
+        }
+    }
+    pub fn immune_restore(&mut self) {
+        if let Some((m, bk)) = self.immune_backup.take() {
+            let cur = self.player().and_then(|pl| self.module(pl, 0x20));
+            if cur == Some(m) {
+                for (i, v) in bk.iter().enumerate() {
+                    self.p.w(m + 0x2C + i * 4, *v);
+                    self.p.w(m + 0x10 + i * 4, *v);
+                }
+            }
+        }
+    }
+
+    // ---------- params ----------
+    pub fn param_table(&self, name: &str) -> Option<usize> {
+        let base = self.p.ptr(self.b.solo_param)?;
+        for i in 0..300usize {
+            let Some(hdr) = self.p.ptr(base + i * 72 + 0x88) else { continue };
+            let Some(np) = self.p.ptr(hdr + 24) else { continue };
+            if self.p.read_wstr(np, 64).as_deref() == Some(name) {
+                return self.p.ptr(hdr + 0x80).and_then(|x| self.p.ptr(x + 0x80));
+            }
+        }
+        None
+    }
+    pub fn param_rows(&self, table: usize) -> Vec<(i32, usize)> {
+        let n: u16 = self.p.r(table + 10).unwrap_or(0);
+        let raw = self.p.read_bytes(table + 64, n as usize * 24).unwrap_or_default();
+        raw.chunks(24).map(|c| {
+            let id = i32::from_le_bytes(c[0..4].try_into().unwrap());
+            let off = i64::from_le_bytes(c[8..16].try_into().unwrap());
+            (id, (table as i64 + off) as usize)
+        }).collect()
+    }
+    pub fn param_row(&self, name: &str, id: i32) -> Option<usize> {
+        let t = self.param_table(name)?;
+        self.param_rows(t).into_iter().find(|r| r.0 == id).map(|r| r.1)
+    }
+
+    /// pc: multiply player attacks (corrections + flat); npc: scale enemy flat attack
+    pub fn atk_scale(&mut self, tag: &'static str, param: &str, factor: f32, corrections: bool) -> Result<usize, String> {
+        self.atk_restore(tag);
+        let t = self.param_table(param).ok_or(format!("找不到参数表 {param}（进入游戏后再试）"))?;
+        let mut bk = vec![];
+        let sc = |v: u16| -> u16 { ((v as f32 * factor).round()).clamp(1.0, 65535.0) as u16 };
+        for (_, addr) in self.param_rows(t) {
+            let (Some(mut a), Some(mut d)) = (self.p.read_bytes(addr + 0x3E, 0x1C), self.p.read_bytes(addr + 0x186, 4)) else { continue };
+            bk.push((addr, a.clone(), d.clone()));
+            let mut set = |buf: &mut Vec<u8>, o: usize| {
+                let v = u16::from_le_bytes([buf[o], buf[o + 1]]);
+                if v > 0 { buf[o..o + 2].copy_from_slice(&sc(v).to_le_bytes()); }
+            };
+            if corrections { for o in [0, 2, 4, 6] { set(&mut a, o); } set(&mut d, 0); }
+            for o in [0x12, 0x14, 0x16, 0x18] { set(&mut a, o); }
+            set(&mut d, 2);
+            self.p.write_bytes(addr + 0x3E, &a);
+            self.p.write_bytes(addr + 0x186, &d);
+        }
+        let n = bk.len();
+        self.atk_backup.insert(tag, bk);
+        Ok(n)
+    }
+    pub fn atk_restore(&mut self, tag: &str) {
+        if let Some(bk) = self.atk_backup.remove(tag) {
+            for (addr, a, d) in bk { self.p.write_bytes(addr + 0x3E, &a); self.p.write_bytes(addr + 0x186, &d); }
+        }
+    }
+    pub fn restore_all(&mut self) {
+        self.atk_restore("pc");
+        self.atk_restore("npc");
+        self.immune_restore();
+        self.no_damage(false);
+    }
+
+    // ---------- item / relic injection ----------
+    pub fn inject_item(&self, req: &ItemReq) -> Result<String, String> {
+        if !self.has(&["ItemInject", "TlsDefaultCtx", "TlsIndex", "MapItemMan"]) { return Err("物品注入所需特征码缺失".into()); }
+        if self.player().is_none() { return Err("还没进入游戏".into()); }
+        let mut id = req.id as u32;
+        let kind = id >> 28;
+        let (mut eff, mut art, mut m1, mut m2, mut qty, mut slot) = (req.effects, req.art, req.magic1, req.magic2, req.qty.max(1), req.slot);
+        let pgd = self.pgd().ok_or("读不到角色数据")?;
+        match kind {
+            0 => {
+                // staffs/seals keep spells, others keep weapon art
+                let row = self.param_row("EquipParamWeapon", id as i32);
+                let casting = row.and_then(|r| self.p.r::<i32>(r + 4)).map_or(false, |v| v == 3300 || v == 3400);
+                if (4000..=8001).contains(&m1) || (4000..=8001).contains(&m2) {
+                    if casting { art = -1 } else { m1 = -1; m2 = -1 }
+                }
+                for e in eff.iter_mut() {
+                    if *e > 0 {
+                        let cap = effect_cap(*e);
+                        let tier = match cap { None => 0, Some(c) => req.effect_tier.min(c) };
+                        *e += tier as i32;
+                    }
+                }
+                let mut up = req.upgrade.min(3);
+                if let Some(base) = row.and_then(|r| self.p.r::<u32>(r + 0x5C)) {
+                    if base == 0xFFFF_FFFF { up = 0 } else {
+                        let base = base / 100;
+                        if base == 2 && up > 1 { up = 1 } else if base == 1 && up == 3 { up = 2 }
+                    }
+                }
+                id += up;
+                qty = 1;
+                if slot == AUTO_SLOT {
+                    slot = 1;
+                    for i in 0..6 {
+                        if self.p.r::<i32>(pgd + 0x30C + i * 4) == Some(110000) { slot = i as u32; break; }
+                    }
+                }
+            }
+            2 | 4 => {
+                eff = [-1; 3]; art = -1; m1 = -1; m2 = -1;
+                if kind == 4 { qty = qty.clamp(1, 8); slot = 0xFFFF_FFFF; } else {
+                    qty = 1;
+                    if slot == AUTO_SLOT {
+                        slot = 21;
+                        for i in 0..2 {
+                            if self.p.r::<u32>(pgd + 0x360 + i * 4) == Some(0xFFFF_FFFF) { slot = 21 + i as u32; break; }
+                        }
+                    }
+                }
+            }
+            _ => return Err(format!("不支持的物品 ID 0x{id:08X}")),
+        }
+        let buf = self.scratch + 0x1000;
+        let mut tpl: Vec<u8> = vec![0; 0x118];
+        let init: [u32; 19] = [1, 0, !0, !0, !0, !0, !0, !0, !0, 0, 0, 0, !0, !0, !0, !0, !0, 0, 0xFFFF_0001];
+        for (i, v) in init.iter().enumerate() { tpl[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes()); }
+        let put = |t: &mut Vec<u8>, o: usize, v: i32| t[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        put(&mut tpl, 0x8, id as i32);
+        put(&mut tpl, 0xC, art);
+        put(&mut tpl, 0x10, eff[0]);
+        put(&mut tpl, 0x14, eff[1]);
+        put(&mut tpl, 0x18, eff[2]);
+        put(&mut tpl, 0x1C, m1);
+        put(&mut tpl, 0x20, m2);
+        tpl[0x48] = qty as u8;
+        self.p.write_bytes(buf, &tpl);
+        let code = Asm::item_inject(self.tls_set, self.b.tls_index, self.b.tls_ctx, self.b.map_item_man, buf, slot, self.b.item_inject);
+        self.p.write_bytes(self.scratch, &code);
+        if self.p.run(self.scratch, 0, 5000) { Ok(format!("已注入 0x{id:08X}")) } else { Err("远程调用超时/失败".into()) }
+    }
+
+    pub fn inject_relic(&self, relic: i32, attrs: [i32; 3], debuffs: [i32; 3]) -> Result<String, String> {
+        if !self.has(&["Relic1", "Relic2", "Relic3", "CSGaitem", "GameDataMan"]) { return Err("遗物注入所需特征码缺失".into()); }
+        if self.player().is_none() { return Err("还没进入游戏".into()); }
+        if relic < 0 { return Err("请选择遗物种类".into()); }
+        let buf = self.scratch + 0x1400;
+        let mut t = vec![0u8; 0x118];
+        let put = |t: &mut Vec<u8>, o: usize, v: u32| t[o..o + 4].copy_from_slice(&v.to_le_bytes());
+        put(&mut t, 0x20, 0x8000_0000u32.wrapping_add(relic as u32));
+        for o in (0x24..=0x38).step_by(4) { put(&mut t, o, !0); }
+        for o in (0x48..=0x58).step_by(4) { put(&mut t, o, !0); }
+        put(&mut t, 0x28, attrs[0] as u32);
+        put(&mut t, 0x2C, attrs[1] as u32);
+        put(&mut t, 0x30, attrs[2] as u32);
+        put(&mut t, 0x50, debuffs[0] as u32);
+        put(&mut t, 0x54, debuffs[1] as u32);
+        put(&mut t, 0x58, debuffs[2] as u32);
+        self.p.write_bytes(buf, &t);
+        let code = Asm::relic_inject(self.b.cs_gaitem, self.b.game_data_man, buf, self.b.relic1, self.b.relic2, self.b.relic3);
+        self.p.write_bytes(self.scratch + 0x400, &code);
+        if self.p.run(self.scratch + 0x400, 0, 5000) { Ok(format!("已注入遗物 {relic}")) } else { Err("远程调用超时/失败".into()) }
+    }
+
+    // ---------- characters (for auto-deflect) ----------
+    pub fn chr_pos(&self, chr: usize) -> Option<[f32; 3]> {
+        let ph = self.module(chr, 0x68)?;
+        Some([self.p.r(ph + 0x70)?, self.p.r(ph + 0x74)?, self.p.r(ph + 0x78)?])
+    }
+    pub fn chr_anim(&self, chr: usize) -> Option<i32> { self.p.r(self.module(chr, 0x80)? + 0x98) }
+    pub fn chr_hp(&self, chr: usize) -> Option<i32> { self.p.r(self.module(chr, 0)? + 0x140) }
+    pub fn all_chrs(&self) -> Vec<usize> {
+        let mut out = vec![];
+        let Some(w) = self.p.ptr(self.b.world_chr_man) else { return out };
+        let n: i32 = self.p.r(w + CHRSET_COUNT).unwrap_or(0);
+        for s in 0..n.clamp(0, 64) as usize {
+            let Some(set) = self.p.ptr(w + CHRSET_ARRAY + s * 8) else { continue };
+            let cnt: i32 = self.p.r(set + 0x10).unwrap_or(0);
+            let Some(arr) = self.p.ptr(set + 0x18) else { continue };
+            let cnt = cnt.clamp(0, 4096) as usize;
+            let Some(raw) = self.p.read_bytes(arr, cnt * 16) else { continue };
+            for c in raw.chunks(16) {
+                let p = u64::from_le_bytes(c[0..8].try_into().unwrap()) as usize;
+                if p >= 0x10000 { out.push(p); }
+            }
+        }
+        out
+    }
+}
+
+pub const AUTO_SLOT: u32 = 10000;
+
+pub struct ItemReq {
+    pub id: i64,
+    pub upgrade: u32,
+    pub effects: [i32; 3],
+    pub effect_tier: u32,
+    pub art: i32,
+    pub magic1: i32,
+    pub magic2: i32,
+    pub qty: u32,
+    pub slot: u32,
+}
+
+fn effect_cap(id: i32) -> Option<u32> {
+    const C0: &[i32] = &[8883100, 8370000, 8610600, 8881200, 8650000, 8460200, 8884000, 8885000, 8883000, 8884100, 8884200, 8885100, 8885200, 8884300, 8520001, 8330500, 8330700, 8460500, 8530000, 8530100, 8610500, 8610000, 8610100, 8620010, 8610300, 8610400, 8350400, 8360000, 8330900, 8610700, 8620100, 8652000, 8320400, 8450000, 8450100, 8460100, 8410100, 8420100, 8420200, 8430000, 8440200, 8600300, 8620000, 8640000, 8640100, 8460300, 8460400, 8500000, 8530200, 8880200, 8880300, 8880400, 8881000, 8881100, 8650100, 8652100, 8660200, 8880000, 8880100, 8882100, 8882200, 8882300, 8882400, 8882500, 8881300, 8881400, 8881500, 8881600, 8882000];
+    const C1: &[i32] = &[8000000, 8010000, 8010100, 8020000, 8100000, 8100100, 8100200, 8100300, 8100400, 8330400, 8200000, 8200100, 8200200, 8200300, 8200400, 8200500, 8020100, 8020200, 8120000, 8230000];
+    const C2: &[i32] = &[8300000, 8350000, 8320300, 8320100, 8420000, 8670000, 8110000, 8110300, 8110600, 8111000, 8310000, 8600100, 8600200, 8130000, 8330600, 8330000, 8330200, 8320000, 8660000, 8110900, 8110800, 8330100, 8330300, 8340000, 8340100, 8510000, 8140000, 8110200, 8110700, 8660100, 8670100, 8210000, 8210100, 8210200, 8210300, 8110500, 8210400, 8210500, 8210600, 8110100, 8110400];
+    if C2.contains(&id) { Some(2) } else if C1.contains(&id) { Some(1) } else if C0.contains(&id) { Some(0) } else { None }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// Run the exact signature table against the on-disk exe (file offsets mapped to RVAs).
+    #[test]
+    fn sigs_resolve_on_disk_exe() {
+        let path = "D:/SteamLibrary/steamapps/common/ELDEN RING NIGHTREIGN/Game/nightreign.exe";
+        let Ok(d) = std::fs::read(path) else { return };
+        let u32at = |o: usize| u32::from_le_bytes(d[o..o + 4].try_into().unwrap()) as usize;
+        let pe = u32at(0x3c);
+        let nsec = u16::from_le_bytes(d[pe + 6..pe + 8].try_into().unwrap()) as usize;
+        let opt = u16::from_le_bytes(d[pe + 20..pe + 22].try_into().unwrap()) as usize;
+        let mut secs = vec![];
+        for i in 0..nsec {
+            let o = pe + 24 + opt + 40 * i;
+            secs.push((u32at(o + 12), u32at(o + 16), u32at(o + 20), u32at(o + 36)));
+        }
+        let text: Vec<(usize, &[u8])> = secs.iter().filter(|s| s.3 & 0x2000_0000 != 0 && s.0 < 0x0300_0000)
+            .map(|&(va, rs, rp, _)| (va, &d[rp..rp + rs])).collect();
+        let scan = |pat: &str| { let p = Pattern::new(pat); text.iter().find_map(|(va, buf)| p.find(buf).map(|o| va + o)) };
+        let read = |rva: usize| secs.iter().find(|s| s.0 <= rva && rva < s.0 + s.1).map(|s| i32::from_le_bytes(d[s.2 + rva - s.0..s.2 + rva - s.0 + 4].try_into().unwrap()));
+        let (b, missing) = resolve(scan, read);
+        println!("missing {missing:?}");
+        let want = [(b.world_chr_man, 0x3c0f0a8), (b.game_data_man, 0x3c078d0), (b.solo_param, 0x3c28880), (b.cs_gaitem, 0x3c131c8),
+            (b.map_item_man, 0x3c10b68), (b.tls_ctx, 0x4683528), (b.tls_index, 0x4683530), (b.item_inject, 0x57ca60),
+            (b.relic1, 0x69fed0), (b.relic2, 0x1f0160), (b.relic3, 0x8b9bc0), (b.soul, 0x2098c0), (b.murk, 0x209730), (b.sigil, 0x209970)];
+        for (got, exp) in want { assert_eq!(got, exp, "got {got:#x} want {exp:#x}"); }
+        assert!(missing.is_empty());
+    }
+}
