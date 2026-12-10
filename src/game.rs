@@ -16,6 +16,7 @@ pub struct Bases {
     pub cs_gaitem: usize,
     pub map_item_man: usize,
     pub tls_ctx: usize,
+    pub tls_main_obj: usize,
     pub tls_index: usize,
     pub item_inject: usize,
     pub relic1: usize,
@@ -33,7 +34,6 @@ pub struct Game {
     pub scratch: usize, // 0x3000 bytes RWX in the game: [0..0x800) code, 0x1000 item buf, 0x1400 relic buf
     tls_set: usize,
     atk_backup: HashMap<&'static str, Vec<(usize, Vec<u8>, Vec<u8>)>>,
-    pub immune_backup: Option<(usize, [i32; 7])>,
 }
 
 /// (name, pattern, add to match, Some((disp offset, instruction length)) for rip-relative globals)
@@ -44,14 +44,15 @@ pub const SIGS: &[(&str, &str, isize, Option<(usize, usize)>)] = &[
     ("CSGaitem", "48 8D 44 24 40 48 89 44 24 50 8B 02 89 44 24 40 48 8B 0D ?? ?? ?? ?? 48 85 C9", 0x10, Some((3, 7))),
     ("MapItemMan", "48 8b c8 e8 ?? ?? ?? ?? 0f 28 00 66 0f 7f 44 24 50", 0x11, Some((3, 7))),
     ("TlsDefaultCtx", "8B 13 48 85 C0 48 0F 44 05 ?? ?? ?? ?? 48 8B 48 58", 5, Some((4, 8))),
+    ("TlsMainObj", "48 8b d8 48 8d 0d ?? ?? ?? ?? 48 89 4c 24 48 4c 8d 48 08 33 c0 48 85 db 4c 0f 44 c8", 3, Some((3, 7))),
     ("TlsIndex", "8D 41 0F 03 C2 83 E0 F0 41 89 00 8B 0D", 0xB, Some((2, 6))),
     ("ItemInject", "40 55 53 56 57 41 54 41 55 41 56 41 57 48 8d 6c 24 f9 48 81 ec e8 00 00 00 48 8b 05 ?? ?? ?? ?? 48 33 c4 48 89 45 ef 4c 89 4c 24 60", 0, None),
     ("Relic1", "45 0F B6 E1 4D 8B F0 48 8B DA 48 8B F1 33 FF", -0x1E, None),
     ("Relic2", "45 0F B6 F1 45 8B F8 4C 8B E2 48 8B D9 33 F6", -0x24, None),
     ("Relic3", "48 89 5C 24 18 48 89 74 24 20 55 57 41 56 48 8D AC 24 ?? ?? ?? ?? 48 81 EC ?? ?? ?? ?? 48 8B 05 ?? ?? ?? ?? 48 33 C4 48 89 85 ?? ?? ?? ?? 8B F2 48 8B F9 48 89 4C 24 ?? 33 DB", 0, None),
-    ("AddRunes", "?? 8b d9 ?? 8d 04 17", -0xD, None),
-    ("AddMurk", "?? 8b 81 d0 00 00 00 ?? 8b d1 b9", 0, None),
-    ("AddSigil", "?? 8b 41 5c ?? 8b d1", 0, None),
+    ("AddRunes", "44 8d 04 17 33 d2 45 85 c0 79 05 44 8b c2 eb 0c b8 ff c9 9a 3b", -0x10, None),
+    ("AddMurk", "3b c1 0f 4f c1 45 33 c9 85 c0 41 8b d1 0f 49 d0 41 89 92 d0 00 00 00", -0x13, None),
+    ("AddSigil", "3b c1 0f 4f c1 45 33 c9 85 c0 41 8b d1 0f 49 d0 41 89 52 5c", -0x10, None),
 ];
 
 pub fn resolve(scan: impl Fn(&str) -> Option<usize>, read_i32: impl Fn(usize) -> Option<i32>) -> (Bases, Vec<&'static str>) {
@@ -66,7 +67,7 @@ pub fn resolve(scan: impl Fn(&str) -> Option<usize>, read_i32: impl Fn(usize) ->
         let slot = match *name {
             "WorldChrMan" => &mut b.world_chr_man, "GameDataMan" => &mut b.game_data_man,
             "SoloParamRepository" => &mut b.solo_param, "CSGaitem" => &mut b.cs_gaitem,
-            "MapItemMan" => &mut b.map_item_man, "TlsDefaultCtx" => &mut b.tls_ctx, "TlsIndex" => &mut b.tls_index,
+            "MapItemMan" => &mut b.map_item_man, "TlsDefaultCtx" => &mut b.tls_ctx, "TlsMainObj" => &mut b.tls_main_obj, "TlsIndex" => &mut b.tls_index,
             "ItemInject" => &mut b.item_inject, "Relic1" => &mut b.relic1, "Relic2" => &mut b.relic2,
             "Relic3" => &mut b.relic3, "AddRunes" => &mut b.soul, "AddMurk" => &mut b.murk, _ => &mut b.sigil,
         };
@@ -90,7 +91,6 @@ impl Game {
             p, b, missing, scratch,
             tls_set: kernel_proc("kernel32.dll", "TlsSetValue"),
             atk_backup: HashMap::new(),
-            immune_backup: None,
         })
     }
 
@@ -143,27 +143,17 @@ impl Game {
     }
 
     // ---------- status immunity ----------
-    pub fn immune_tick(&mut self) {
+    /// Keep current resist (+0x10..+0x28) equal to max resist (+0x2C..+0x44) without ever
+    /// modifying max resist — avoids triggering Elden Ring / Nightreign's "rainbow bar" HUD popup.
+    pub fn immune_tick(&self) {
         let Some(pl) = self.player() else { return };
         let Some(m) = self.module(pl, 0x20) else { return };
-        if self.immune_backup.map_or(true, |(a, _)| a != m) {
-            let mut bk = [0i32; 7];
-            for (i, v) in bk.iter_mut().enumerate() { *v = self.p.r(m + 0x2C + i * 4).unwrap_or(0); }
-            self.immune_backup = Some((m, bk));
-        }
+        let Some(raw) = self.p.read_bytes(m + 0x10, 56) else { return };
         for i in 0..7 {
-            self.p.w(m + 0x2C + i * 4, 999_999i32);
-            self.p.w(m + 0x10 + i * 4, 999_999i32);
-        }
-    }
-    pub fn immune_restore(&mut self) {
-        if let Some((m, bk)) = self.immune_backup.take() {
-            let cur = self.player().and_then(|pl| self.module(pl, 0x20));
-            if cur == Some(m) {
-                for (i, v) in bk.iter().enumerate() {
-                    self.p.w(m + 0x2C + i * 4, *v);
-                    self.p.w(m + 0x10 + i * 4, *v);
-                }
+            let cur = i32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap());
+            let max = i32::from_le_bytes(raw[28 + i * 4..32 + i * 4].try_into().unwrap());
+            if max > 0 && cur != max {
+                self.p.w(m + 0x10 + i * 4, max);
             }
         }
     }
@@ -203,7 +193,7 @@ impl Game {
         for (_, addr) in self.param_rows(t) {
             let (Some(mut a), Some(mut d)) = (self.p.read_bytes(addr + 0x3E, 0x1C), self.p.read_bytes(addr + 0x186, 4)) else { continue };
             bk.push((addr, a.clone(), d.clone()));
-            let mut set = |buf: &mut Vec<u8>, o: usize| {
+            let set = |buf: &mut Vec<u8>, o: usize| {
                 let v = u16::from_le_bytes([buf[o], buf[o + 1]]);
                 if v > 0 { buf[o..o + 2].copy_from_slice(&sc(v).to_le_bytes()); }
             };
@@ -225,7 +215,6 @@ impl Game {
     pub fn restore_all(&mut self) {
         self.atk_restore("pc");
         self.atk_restore("npc");
-        self.immune_restore();
         self.no_damage(false);
     }
 
@@ -283,8 +272,18 @@ impl Game {
             _ => return Err(format!("不支持的物品 ID 0x{id:08X}")),
         }
         let buf = self.scratch + 0x1000;
-        let mut tpl: Vec<u8> = vec![0; 0x118];
-        let init: [u32; 19] = [1, 0, !0, !0, !0, !0, !0, !0, !0, 0, 0, 0, !0, !0, !0, !0, !0, 0, 0xFFFF_0001];
+        let mut tpl: Vec<u8> = vec![0; 0x120];
+        // 1.03.3 ItemBuf: [0]=count(1), [4]=0, [8..58]=0x50-byte entry (BaseItemSpec 0x48 + qty/durability 0x08)
+        let init: [u32; 22] = [
+            1, 0,                   // +0x00 count, +0x04 pad
+            !0, !0, !0, !0, !0,     // +0x08 id, +0x0C art, +0x10..+0x18 effects[0..3]
+            !0, !0,                 // +0x1C magic1, +0x20 magic2
+            0xFF00_0000,            // +0x24 (+0x1C..+0x1F of BaseItemSpec: u16 0, u8 0, u8 0xFF)
+            0, 0,                   // +0x28, +0x2C
+            !0, !0, !0, !0, !0, !0, // +0x30..+0x44 (+0x28..+0x3F of BaseItemSpec)
+            0, 0,                   // +0x48, +0x4C (+0x40..+0x47 of BaseItemSpec)
+            0xFFFF_0001, 0,         // +0x50 qty(u16) | durability(i16=-1), +0x54 pad
+        ];
         for (i, v) in init.iter().enumerate() { tpl[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes()); }
         let put = |t: &mut Vec<u8>, o: usize, v: i32| t[o..o + 4].copy_from_slice(&v.to_le_bytes());
         put(&mut tpl, 0x8, id as i32);
@@ -294,9 +293,12 @@ impl Game {
         put(&mut tpl, 0x18, eff[2]);
         put(&mut tpl, 0x1C, m1);
         put(&mut tpl, 0x20, m2);
-        tpl[0x48] = qty as u8;
+        tpl[0x50..0x52].copy_from_slice(&(qty as u16).to_le_bytes());
         self.p.write_bytes(buf, &tpl);
-        let code = Asm::item_inject(self.tls_set, self.b.tls_index, self.b.tls_ctx, self.b.map_item_man, buf, slot, self.b.item_inject);
+        let ctx_val = self.p.ptr(self.b.tls_ctx)
+            .or_else(|| (self.b.tls_main_obj != 0).then_some(self.b.tls_main_obj + 0x98))
+            .unwrap_or(0);
+        let code = Asm::item_inject(self.tls_set, self.b.tls_index, ctx_val, self.b.map_item_man, buf, slot, self.b.item_inject);
         self.p.write_bytes(self.scratch, &code);
         if self.p.run(self.scratch, 0, 5000) { Ok(format!("已注入 0x{id:08X}")) } else { Err("远程调用超时/失败".into()) }
     }
@@ -310,7 +312,8 @@ impl Game {
         let put = |t: &mut Vec<u8>, o: usize, v: u32| t[o..o + 4].copy_from_slice(&v.to_le_bytes());
         put(&mut t, 0x20, 0x8000_0000u32.wrapping_add(relic as u32));
         for o in (0x24..=0x38).step_by(4) { put(&mut t, o, !0); }
-        for o in (0x48..=0x58).step_by(4) { put(&mut t, o, !0); }
+        t[0x3F] = 0xFF;
+        for o in (0x48..=0x5C).step_by(4) { put(&mut t, o, !0); }
         put(&mut t, 0x28, attrs[0] as u32);
         put(&mut t, 0x2C, attrs[1] as u32);
         put(&mut t, 0x30, attrs[2] as u32);
@@ -335,7 +338,7 @@ impl Game {
         let Some(w) = self.p.ptr(self.b.world_chr_man) else { return out };
         let n: i32 = self.p.r(w + CHRSET_COUNT).unwrap_or(0);
         for s in 0..n.clamp(0, 64) as usize {
-            let Some(set) = self.p.ptr(w + CHRSET_ARRAY + s * 8) else { continue };
+            let Some(set) = self.p.ptr(w + CHRSET_ARRAY + s * 0x18) else { continue };
             let cnt: i32 = self.p.r(set + 0x10).unwrap_or(0);
             let Some(arr) = self.p.ptr(set + 0x18) else { continue };
             let cnt = cnt.clamp(0, 4096) as usize;
@@ -394,9 +397,35 @@ mod tests {
         let (b, missing) = resolve(scan, read);
         println!("missing {missing:?}");
         let want = [(b.world_chr_man, 0x3c0f0a8), (b.game_data_man, 0x3c078d0), (b.solo_param, 0x3c28880), (b.cs_gaitem, 0x3c131c8),
-            (b.map_item_man, 0x3c10b68), (b.tls_ctx, 0x4683528), (b.tls_index, 0x4683530), (b.item_inject, 0x57ca60),
+            (b.map_item_man, 0x3c10b68), (b.tls_ctx, 0x4683528), (b.tls_main_obj, 0x3c1f880), (b.tls_index, 0x4683530), (b.item_inject, 0x57ca60),
             (b.relic1, 0x69fed0), (b.relic2, 0x1f0160), (b.relic3, 0x8b9bc0), (b.soul, 0x2098c0), (b.murk, 0x209730), (b.sigil, 0x209970)];
         for (got, exp) in want { assert_eq!(got, exp, "got {got:#x} want {exp:#x}"); }
         assert!(missing.is_empty());
+    }
+
+    /// If nightreign.exe is currently running, verify live attach resolves all 14 signatures
+    /// and reads valid player / param / ChrSet data (read-only).
+    #[test]
+    fn live_attach_if_running() {
+        let Ok(g) = Game::attach() else { return };
+        let base = g.p.base;
+        let missing = g.missing.clone();
+        let b = g.b;
+        let hp = g.hp();
+        let fp_st = g.fp_st();
+        let runes = g.runes();
+        let pc_tbl = g.param_table("AtkParam_Pc");
+        let npc_tbl = g.param_table("AtkParam_Npc");
+        let chrs = g.all_chrs();
+        g.p.free(g.scratch);
+        println!("live pid={} base={base:#x} missing={missing:?}", g.p.pid);
+        println!("live hp={hp:?} fp_st={fp_st:?} runes={runes:?} pc_tbl={pc_tbl:?} npc_tbl={npc_tbl:?} chrs={}", chrs.len());
+        assert!(missing.is_empty(), "live missing sigs: {missing:?}");
+        let want = [(b.world_chr_man - base, 0x3c0f0a8), (b.game_data_man - base, 0x3c078d0), (b.solo_param - base, 0x3c28880),
+            (b.cs_gaitem - base, 0x3c131c8), (b.map_item_man - base, 0x3c10b68), (b.tls_ctx - base, 0x4683528),
+            (b.tls_main_obj - base, 0x3c1f880), (b.tls_index - base, 0x4683530), (b.item_inject - base, 0x57ca60),
+            (b.relic1 - base, 0x69fed0), (b.relic2 - base, 0x1f0160), (b.relic3 - base, 0x8b9bc0), (b.soul - base, 0x2098c0),
+            (b.murk - base, 0x209730), (b.sigil - base, 0x209970)];
+        for (got, exp) in want { assert_eq!(got, exp, "live RVA got {got:#x} want {exp:#x}"); }
     }
 }

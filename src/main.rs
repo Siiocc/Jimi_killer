@@ -1,8 +1,10 @@
 #![windows_subsystem = "windows"]
 mod asm;
+mod config;
 mod game;
 mod input;
 mod mem;
+mod sound;
 mod theme;
 
 use eframe::egui;
@@ -84,7 +86,7 @@ fn load_lists() -> Lists {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct DeflectCfg {
     pub range: f32,
     pub anim_lo: i32,
@@ -113,6 +115,7 @@ struct Shared {
     deflect: bool,
     dcfg: DeflectCfg,
     dinfo: DeflectInfo,
+    dirty: bool,
     log: Vec<String>,
 }
 
@@ -129,19 +132,18 @@ fn worker(sh: Arc<Mutex<Shared>>) {
     let mut pressed = false;
     let mut phase_until = Instant::now();
     let mut was_god = false;
-    let mut was_immune = false;
     let mut cands: Vec<usize> = vec![];
     let mut cands_at = Instant::now();
     loop {
         std::thread::sleep(Duration::from_millis(10));
         let hk = keys.poll();
         let mut s = sh.lock().unwrap();
-        if hk[0] { s.lock_hp = !s.lock_hp; let v = s.lock_hp; s.log(format!("[F1] 锁血 {}", onoff(v))); }
-        if hk[1] { s.god = !s.god; let v = s.god; s.log(format!("[F2] 无敌 {}", onoff(v))); }
-        if hk[2] { s.immune = !s.immune; let v = s.immune; s.log(format!("[F3] 免疫异常 {}", onoff(v))); }
-        if hk[4] { s.lock_fp = !s.lock_fp; let v = s.lock_fp; s.log(format!("[F5] 锁蓝 {}", onoff(v))); }
-        if hk[5] { s.lock_st = !s.lock_st; let v = s.lock_st; s.log(format!("[F6] 锁绿 {}", onoff(v))); }
-        if hk[3] { s.deflect = !s.deflect; let v = s.deflect; s.log(format!("[F4] 执行者自动格挡 {}", onoff(v))); }
+        if hk[0] { s.lock_hp = !s.lock_hp; let v = s.lock_hp; s.dirty = true; sound::play(v); s.log(format!("[F1] 锁血 {}", onoff(v))); }
+        if hk[1] { s.god = !s.god; let v = s.god; s.dirty = true; sound::play(v); s.log(format!("[F2] 无敌 {}", onoff(v))); }
+        if hk[2] { s.immune = !s.immune; let v = s.immune; s.dirty = true; sound::play(v); s.log(format!("[F10] 免疫异常 {}", onoff(v))); }
+        if hk[4] { s.lock_fp = !s.lock_fp; let v = s.lock_fp; s.dirty = true; sound::play(v); s.log(format!("[F5] 锁蓝 {}", onoff(v))); }
+        if hk[5] { s.lock_st = !s.lock_st; let v = s.lock_st; s.dirty = true; sound::play(v); s.log(format!("[F6] 锁绿 {}", onoff(v))); }
+        if hk[3] { s.deflect = !s.deflect; let v = s.deflect; s.dirty = true; sound::play(v); s.log(format!("[F4] 执行者自动格挡 {}", onoff(v))); }
         let (lock_hp, immune, god, deflect, cfg) = (s.lock_hp, s.immune, s.god, s.deflect, s.dcfg.clone());
         let (lock_fp, lock_st) = (s.lock_fp, s.lock_st);
         let mut info = DeflectInfo::default();
@@ -154,7 +156,7 @@ fn worker(sh: Arc<Mutex<Shared>>) {
                 if lock_fp { g.fill_fp(); }
                 if lock_st { g.fill_stamina(); }
                 if god != was_god { g.no_damage(god); was_god = god; } else if god { g.no_damage(true); }
-                if immune { g.immune_tick(); was_immune = true; } else if was_immune { g.immune_restore(); was_immune = false; }
+                if immune { g.immune_tick(); }
                 if deflect {
                     fg = input::is_foreground(g.p.pid);
                     if let Some(pl) = g.player() {
@@ -293,6 +295,10 @@ struct App {
     tab: Tab,
     atk_mul: f32,
     def_mul: f32,
+    atk_on: bool,
+    def_on: bool,
+    remember: bool,
+    last_saved: Option<config::SavedState>,
     runes_input: i32,
     add_amount: [i32; 3],
     cat: ItemCat,
@@ -313,20 +319,27 @@ struct App {
 impl App {
     fn new(cc: &eframe::CreationContext) -> App {
         theme::apply(&cc.egui_ctx);
+        let loaded = config::SavedState::load();
+        let restored = loaded.as_ref().map_or(false, |c| c.remember);
+        let init = if restored { loaded.unwrap() } else { config::SavedState::default() };
         let sh = Arc::new(Mutex::new(Shared {
-            game: None, lock_hp: false, lock_fp: false, lock_st: false, immune: false, god: false, deflect: false,
-            dcfg: DeflectCfg { range: 6.0, anim_lo: 3000, anim_hi: 3999, hold_ms: 60, gap_ms: 90, tap_mode: true, key: input::Key::MouseRight },
-            dinfo: DeflectInfo::default(), log: vec![],
+            game: None, lock_hp: init.lock_hp, lock_fp: init.lock_fp, lock_st: init.lock_st,
+            immune: init.immune, god: init.god, deflect: init.deflect,
+            dcfg: init.dcfg.clone(),
+            dinfo: DeflectInfo::default(), dirty: false, log: vec![],
         }));
         { let sh2 = sh.clone(); std::thread::spawn(move || worker(sh2)); }
         let mut app = App {
             sh, lists: load_lists(), bg: theme::Background::load(&cc.egui_ctx), tab: Tab::Common,
-            atk_mul: 2.0, def_mul: 2.0, runes_input: 999_999, add_amount: [100_000, 100_000, 100],
+            atk_mul: init.atk_mul, def_mul: init.def_mul, atk_on: init.atk_on, def_on: init.def_on,
+            remember: init.remember, last_saved: Some(init.clone()),
+            runes_input: init.runes_input, add_amount: init.add_amount,
             cat: ItemCat::Weapon, wb: WeaponBrowser::new(), tb: WeaponBrowser::new(), gb: WeaponBrowser::new(), rb: RelicBrowser::new(),
             eff: [Picker::new(), Picker::new(), Picker::new()], art: Picker::new(), mag: [Picker::new(), Picker::new()],
             tier: 0, eff_tier: 0, qty: 1,
             rattr: [Picker::new(), Picker::new(), Picker::new()], rdeb: [Picker::new(), Picker::new(), Picker::new()],
         };
+        if restored { app.sh.lock().unwrap().log("已自动恢复上次状态"); }
         match std::env::var("JIMI_TEST_TAB").as_deref() { // dev only
             Ok("item") => { app.tab = Tab::Item; app.wb.cat = Some("刀".into()); }
             Ok("tal") => { app.tab = Tab::Item; app.cat = ItemCat::Talisman; }
@@ -339,18 +352,63 @@ impl App {
         app
     }
 
-    fn connect(&mut self) {
-        let mut s = self.sh.lock().unwrap();
-        if let Some(g) = s.game.as_mut() { g.restore_all(); g.p.free(g.scratch); }
-        s.game = None;
-        match Game::attach() {
-            Ok(g) => {
-                let msg = if g.missing.is_empty() { format!("已连接 nightreign.exe（PID {}），全部特征码正常", g.p.pid) }
-                    else { format!("已连接（PID {}），缺失：{}", g.p.pid, g.missing.join("、")) };
-                s.game = Some(g);
-                s.log(msg);
+    fn snapshot(&self) -> config::SavedState {
+        let s = self.sh.lock().unwrap();
+        config::SavedState {
+            remember: self.remember,
+            lock_hp: s.lock_hp, lock_fp: s.lock_fp, lock_st: s.lock_st,
+            god: s.god, immune: s.immune, deflect: s.deflect,
+            atk_mul: self.atk_mul, def_mul: self.def_mul,
+            atk_on: self.atk_on, def_on: self.def_on,
+            runes_input: self.runes_input, add_amount: self.add_amount,
+            dcfg: s.dcfg.clone(),
+        }
+    }
+
+    fn sync_config(&mut self) {
+        { let mut s = self.sh.lock().unwrap(); s.dirty = false; }
+        let cur = self.snapshot();
+        let prev_remember = self.last_saved.as_ref().map_or(false, |p| p.remember);
+        if self.remember {
+            if self.last_saved.as_ref() != Some(&cur) {
+                cur.save();
+                self.last_saved = Some(cur);
             }
-            Err(e) => s.log(e),
+        } else if prev_remember {
+            let off = config::SavedState::default();
+            off.save();
+            self.last_saved = Some(off);
+        }
+    }
+
+    fn connect(&mut self) {
+        let mut ok = false;
+        {
+            let mut s = self.sh.lock().unwrap();
+            if let Some(g) = s.game.as_mut() { g.restore_all(); g.p.free(g.scratch); }
+            s.game = None;
+            match Game::attach() {
+                Ok(g) => {
+                    let msg = if g.missing.is_empty() { format!("已连接 nightreign.exe（PID {}），全部特征码正常", g.p.pid) }
+                        else { format!("已连接（PID {}），缺失：{}", g.p.pid, g.missing.join("、")) };
+                    s.game = Some(g);
+                    s.log(msg);
+                    ok = true;
+                }
+                Err(e) => s.log(e),
+            }
+        }
+        if ok {
+            if self.atk_on {
+                let m = self.atk_mul;
+                let r = self.with_game(|g| g.atk_scale("pc", "AtkParam_Pc", m, true));
+                self.report(r, |n| format!("已恢复攻击倍率 ×{m}（{n} 行）"));
+            }
+            if self.def_on {
+                let m = self.def_mul;
+                let r = self.with_game(|g| g.atk_scale("npc", "AtkParam_Npc", 1.0 / m, false));
+                self.report(r, |n| format!("已恢复防御倍率 ÷{m}（{n} 行）"));
+            }
         }
     }
 
@@ -368,9 +426,9 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         ui.ctx().request_repaint_after(Duration::from_millis(200));
         if let Some(bg) = &self.bg { bg.paint(ui); }
-        let (connected, pid) = {
+        let (connected, pid, missing_cnt) = {
             let s = self.sh.lock().unwrap();
-            (s.game.is_some(), s.game.as_ref().map(|g| g.p.pid).unwrap_or(0))
+            (s.game.is_some(), s.game.as_ref().map(|g| g.p.pid).unwrap_or(0), s.game.as_ref().map(|g| g.missing.len()).unwrap_or(0))
         };
         egui::Panel::top("top").frame(egui::Frame::new().inner_margin(egui::Margin { left: 20, right: 20, top: 12, bottom: 8 })).show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -379,7 +437,8 @@ impl eframe::App for App {
                 ui.label(RichText::new("黑夜君临 1.03.3 · HajimiMod 离线修改器").size(22.0).color(DIM));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.button("重新连接").clicked() { self.connect(); }
-                    if connected { ui.label(RichText::new(format!("● 已连接  PID {pid}")).color(GOOD).strong()); }
+                    if connected && missing_cnt == 0 { ui.label(RichText::new(format!("● 已连接  PID {pid}")).color(GOOD).strong()); }
+                    else if connected { ui.label(RichText::new(format!("▲ 已连接  PID {pid}（缺 {missing_cnt} 个特征码）")).color(BAD).strong()); }
                     else { ui.label(RichText::new("● 未连接").color(BAD).strong()); }
                 });
             });
@@ -414,9 +473,11 @@ impl eframe::App for App {
                 Tab::About => self.ui_about(ui),
             });
         });
+        self.sync_config();
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.sync_config();
         if let Ok(mut s) = self.sh.lock() {
             s.deflect = false;
             if let Some(g) = s.game.as_mut() { g.restore_all(); g.p.free(g.scratch); }
@@ -431,7 +492,7 @@ fn toggle(ui: &mut egui::Ui, v: &mut bool, title: &str, sub: &str, key: &str) {
         let b = egui::Button::new(txt).min_size(egui::vec2(64.0, 36.0))
             .fill(if *v { Color32::from_rgba_premultiplied(130, 70, 220, 240) } else { Color32::from_rgba_premultiplied(40, 26, 64, 220) })
             .stroke(egui::Stroke::new(1.5, if *v { ORCHID } else { VIOLET.gamma_multiply(0.5) }));
-        if ui.add(b).clicked() { *v = !*v; }
+        if ui.add(b).clicked() { *v = !*v; sound::play(*v); }
         ui.label(RichText::new(title).size(23.0).strong().color(Color32::WHITE));
         ui.label(RichText::new(sub).color(DIM));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| { ui.label(RichText::new(key).color(ORCHID).monospace()); });
@@ -446,12 +507,22 @@ impl App {
             toggle(ui, &mut s.lock_fp, "锁蓝", "专注值（FP）一直满", "F5");
             toggle(ui, &mut s.lock_st, "锁绿", "精力（耐力）一直满", "F6");
             toggle(ui, &mut s.god, "无敌", "不受伤害", "F2");
-            toggle(ui, &mut s.immune, "免疫异常", "毒 / 腐败 / 出血 / 死疫 / 冻伤 / 睡眠 / 发狂", "F3");
+            toggle(ui, &mut s.immune, "免疫异常", "毒 / 腐败 / 出血 / 死疫 / 冻伤 / 睡眠 / 发狂", "F10");
             if let Some((c, m)) = s.game.as_ref().and_then(|g| g.hp()) {
                 ui.label(RichText::new(format!("当前血量  {c} / {m}")).color(GOOD));
             }
             if let Some((f, fm, st, sm)) = s.game.as_ref().and_then(|g| g.fp_st()) {
                 ui.label(RichText::new(format!("专注值  {f} / {fm}　　精力  {st} / {sm}")).color(GOOD));
+            }
+            drop(s);
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            let before = self.remember;
+            toggle(ui, &mut self.remember, "记住上次状态", "开启后自动保存开关、倍率与弹刀参数，下次打开自动恢复", "自动");
+            if self.remember != before {
+                let msg = if self.remember { "已开启「记住上次状态」（将保存在 Jimi_killer.json）" } else { "已关闭「记住上次状态」" };
+                self.sh.lock().unwrap().log(msg);
             }
         });
         ui.add_space(10.0);
@@ -462,9 +533,11 @@ impl App {
                 if ui.button("应用").clicked() {
                     let m = self.atk_mul;
                     let r = self.with_game(|g| g.atk_scale("pc", "AtkParam_Pc", m, true));
+                    if r.is_ok() { self.atk_on = true; sound::play(true); }
                     self.report(r, |n| format!("攻击倍率 ×{m} 已应用（{n} 行）"));
                 }
-                if ui.button("还原").clicked() { let _ = self.with_game(|g| { g.atk_restore("pc"); Ok(()) }); self.sh.lock().unwrap().log("攻击倍率已还原"); }
+                if ui.button("还原").clicked() { let _ = self.with_game(|g| { g.atk_restore("pc"); Ok(()) }); self.atk_on = false; sound::play(false); self.sh.lock().unwrap().log("攻击倍率已还原"); }
+                if self.atk_on { ui.label(RichText::new("● 已生效").color(GOOD)); }
             });
             ui.horizontal(|ui| {
                 ui.add_sized([150.0, 34.0], egui::Label::new("防御倍率  ÷"));
@@ -472,9 +545,11 @@ impl App {
                 if ui.button("应用").clicked() {
                     let m = self.def_mul;
                     let r = self.with_game(|g| g.atk_scale("npc", "AtkParam_Npc", 1.0 / m, false));
+                    if r.is_ok() { self.def_on = true; sound::play(true); }
                     self.report(r, |n| format!("防御倍率 ÷{m} 已应用（{n} 行）"));
                 }
-                if ui.button("还原").clicked() { let _ = self.with_game(|g| { g.atk_restore("npc"); Ok(()) }); self.sh.lock().unwrap().log("防御倍率已还原"); }
+                if ui.button("还原").clicked() { let _ = self.with_game(|g| { g.atk_restore("npc"); Ok(()) }); self.def_on = false; sound::play(false); self.sh.lock().unwrap().log("防御倍率已还原"); }
+                if self.def_on { ui.label(RichText::new("● 已生效").color(GOOD)); }
             });
             ui.label(RichText::new("攻击倍率：你方攻击伤害 ×N　防御倍率：敌人攻击伤害 ÷N　（关闭修改器自动还原）").color(DIM));
         });
@@ -665,8 +740,8 @@ impl App {
             for t in [
                 "1. 先用 HajimiMod 启动游戏，进圆桌厅后打开本程序（或点右上角「重新连接」）。",
                 "2. 物品列表包含 HajimiMod（NRCombo 2.8.1）新增的武器、护符、道具、遗物和遗物词条；不开 MOD 时这些无效。",
-                "3. 热键：F1 锁血　F2 无敌　F3 免疫异常　F4 执行者自动格挡　F5 锁蓝　F6 锁绿。",
-                "4. 关闭本程序会还原攻击 / 防御倍率、免疫异常和无敌。",
+                "3. 热键：F1 锁血　F2 无敌　F10 免疫异常　F4 执行者自动格挡　F5 锁蓝　F6 锁绿（开启叮、关闭咚）。",
+                "4. 开启「记住上次状态」后会在同目录保存 Jimi_killer.json，下次打开自动恢复。关闭本程序会自动还原倍率与无敌。",
                 "仅限离线游玩，不要用于正版联机。",
             ] { ui.label(t); }
         });
@@ -676,7 +751,7 @@ impl App {
             card(ui, "地址", |ui| {
                 ui.label(RichText::new(format!("模块基址 0x{:X}", g.p.base)).monospace());
                 let b = g.b;
-                for (n, v) in [("WorldChrMan", b.world_chr_man), ("GameDataMan", b.game_data_man), ("SoloParamRepository", b.solo_param), ("CSGaitem", b.cs_gaitem), ("MapItemMan", b.map_item_man), ("TlsDefaultCtx", b.tls_ctx), ("TlsIndex", b.tls_index), ("ItemInject", b.item_inject), ("Relic1", b.relic1), ("Relic2", b.relic2), ("Relic3", b.relic3), ("AddRunes", b.soul), ("AddMurk", b.murk), ("AddSigil", b.sigil)] {
+                for (n, v) in [("WorldChrMan", b.world_chr_man), ("GameDataMan", b.game_data_man), ("SoloParamRepository", b.solo_param), ("CSGaitem", b.cs_gaitem), ("MapItemMan", b.map_item_man), ("TlsDefaultCtx", b.tls_ctx), ("TlsMainObj", b.tls_main_obj), ("TlsIndex", b.tls_index), ("ItemInject", b.item_inject), ("Relic1", b.relic1), ("Relic2", b.relic2), ("Relic3", b.relic3), ("AddRunes", b.soul), ("AddMurk", b.murk), ("AddSigil", b.sigil)] {
                     ui.label(RichText::new(format!("{n:<20} {}", if v == 0 { "未找到".to_string() } else { format!("nightreign.exe+{:X}", v - g.p.base) })).monospace().color(DIM));
                 }
             });

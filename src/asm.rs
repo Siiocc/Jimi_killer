@@ -18,20 +18,21 @@ impl Asm {
 
     pub fn bytes(&self) -> Vec<u8> { self.0.clone() }
 
-    /// TlsSetValue(*tls_index_ptr, *ctx_ptr); MapItemMan->inject(buf, buf+0xA4, buf+0x6C, 0, 0, slot)
-    pub fn item_inject(tls_set: usize, tls_index: usize, ctx_ptr: usize, map_item_man: usize, buf: usize, slot: u32, func: usize) -> Vec<u8> {
+    /// TlsSetValue(*tls_index_ptr, ctx_val); MapItemMan->inject(buf, buf+0xAC, buf+0x74, buf+0x78, 0, slot)
+    pub fn item_inject(tls_set: usize, tls_index: usize, ctx_val: usize, map_item_man: usize, buf: usize, slot: u32, func: usize) -> Vec<u8> {
         let mut a = Asm::new();
         a.sub_rsp(0x228)
             .mov_rax(tls_index).b(&[0x8B, 0x08])            // mov ecx,[rax]
-            .mov_rdx(ctx_ptr).b(&[0x48, 0x8B, 0x12])        // mov rdx,[rdx]
+            .mov_rdx(ctx_val)                               // mov rdx,ctx_val
             .mov_rax(tls_set).call_rax()
             .mov_rcx(map_item_man).b(&[0x48, 0x8B, 0x09])   // mov rcx,[rcx]
             .mov_rdx(buf)
-            .b(&[0x4C, 0x8D, 0x4A, 0x6C])                   // lea r9,[rdx+6C]
-            .b(&[0x4C, 0x8D, 0x82, 0xA4, 0, 0, 0])          // lea r8,[rdx+A4]
-            .b(&[0xC7, 0x44, 0x24, 0x30]).d(slot)           // mov dword [rsp+30],slot
-            .b(&[0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0]) // mov qword [rsp+20],0
+            .b(&[0x4C, 0x8D, 0x4A, 0x74])                   // lea r9,[rdx+74]
+            .b(&[0x4C, 0x8D, 0x82, 0xAC, 0, 0, 0])          // lea r8,[rdx+AC]
+            .b(&[0x48, 0x8D, 0x42, 0x78])                   // lea rax,[rdx+78]
+            .b(&[0x48, 0x89, 0x44, 0x24, 0x20])             // mov [rsp+20],rax
             .b(&[0xC6, 0x44, 0x24, 0x28, 0])                // mov byte [rsp+28],0
+            .b(&[0xC7, 0x44, 0x24, 0x30]).d(slot)           // mov dword [rsp+30],slot
             .mov_rax(func).call_rax()
             .add_rsp(0x228).ret();
         a.bytes()

@@ -33,6 +33,19 @@ struct MODULEENTRY32W {
     szExePath: [u16; 260],
 }
 
+#[repr(C)]
+struct MEMORY_BASIC_INFORMATION {
+    BaseAddress: usize,
+    AllocationBase: usize,
+    AllocationProtect: u32,
+    __align1: u32,
+    RegionSize: usize,
+    State: u32,
+    Protect: u32,
+    Type: u32,
+    __align2: u32,
+}
+
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> HANDLE;
@@ -44,6 +57,7 @@ extern "system" {
     fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE;
     fn ReadProcessMemory(h: HANDLE, addr: *const c_void, buf: *mut c_void, size: usize, read: *mut usize) -> BOOL;
     fn WriteProcessMemory(h: HANDLE, addr: *mut c_void, buf: *const c_void, size: usize, written: *mut usize) -> BOOL;
+    fn VirtualQueryEx(h: HANDLE, addr: *const c_void, buf: *mut MEMORY_BASIC_INFORMATION, len: usize) -> usize;
     fn VirtualAllocEx(h: HANDLE, addr: *mut c_void, size: usize, ty: u32, prot: u32) -> *mut c_void;
     fn VirtualFreeEx(h: HANDLE, addr: *mut c_void, size: usize, ty: u32) -> BOOL;
     fn CreateRemoteThread(h: HANDLE, attr: *mut c_void, stack: usize, start: *mut c_void, param: *mut c_void, flags: u32, tid: *mut u32) -> HANDLE;
@@ -118,7 +132,7 @@ impl Process {
                 }
             }
             CloseHandle(snap);
-            let (base, size) = res.ok_or("找不到主模块")?;
+            let Some((base, size)) = res else { CloseHandle(h); return Err("找不到主模块".into()); };
             Ok(Process { h, pid, base, size })
         }
     }
@@ -193,24 +207,51 @@ impl Process {
     }
 
     /// Executable sections of the main module, read from the live process.
+    /// Uses VirtualQueryEx to skip PAGE_GUARD / PAGE_NOACCESS pages (e.g. anti-tamper guard pages inside .text)
+    /// without discarding the rest of the section.
     pub fn exec_sections(&self) -> Vec<(usize, Vec<u8>)> {
+        const MEM_COMMIT: u32 = 0x1000;
+        const PAGE_NOACCESS: u32 = 0x01;
+        const PAGE_GUARD: u32 = 0x100;
+
         let mut out = vec![];
         let Some(hdr) = self.read_bytes(self.base, 0x1000) else { return out };
         let pe = u32::from_le_bytes(hdr[0x3c..0x40].try_into().unwrap()) as usize;
+        if pe + 24 > hdr.len() { return out; }
         let nsec = u16::from_le_bytes(hdr[pe + 6..pe + 8].try_into().unwrap()) as usize;
         let opt = u16::from_le_bytes(hdr[pe + 20..pe + 22].try_into().unwrap()) as usize;
         for i in 0..nsec {
             let o = pe + 24 + opt + 40 * i;
+            if o + 40 > hdr.len() { break; }
             let vsz = u32::from_le_bytes(hdr[o + 8..o + 12].try_into().unwrap()) as usize;
             let va = u32::from_le_bytes(hdr[o + 12..o + 16].try_into().unwrap()) as usize;
             let ch = u32::from_le_bytes(hdr[o + 36..o + 40].try_into().unwrap());
-            if ch & 0x2000_0000 == 0 || va > 0x0300_0000 { continue; } // only the main .text
+            if ch & 0x2000_0000 == 0 || va > 0x0300_0000 || vsz == 0 { continue; } // only the main .text
+            let sec_start = self.base + va;
+            let sec_end = sec_start + vsz;
             let mut buf = vec![0u8; vsz];
-            let mut ok = true;
-            for (k, chunk) in buf.chunks_mut(0x10_0000).enumerate() {
-                if !self.read_into(self.base + va + k * 0x10_0000, chunk) { ok = false; }
+            let mut any_read = false;
+            let mut addr = sec_start;
+            while addr < sec_end {
+                let mut mbi: MEMORY_BASIC_INFORMATION = unsafe { std::mem::zeroed() };
+                let r = unsafe {
+                    VirtualQueryEx(self.h, addr as _, &mut mbi, std::mem::size_of::<MEMORY_BASIC_INFORMATION>())
+                };
+                if r == 0 || mbi.RegionSize == 0 { break; }
+                let reg_end = mbi.BaseAddress.saturating_add(mbi.RegionSize).min(sec_end);
+                if reg_end <= addr { break; }
+                if mbi.State == MEM_COMMIT && (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) == 0 {
+                    let off = addr - sec_start;
+                    let len = reg_end - addr;
+                    for (k, chunk) in buf[off..off + len].chunks_mut(0x10_0000).enumerate() {
+                        if self.read_into(addr + k * 0x10_0000, chunk) {
+                            any_read = true;
+                        }
+                    }
+                }
+                addr = reg_end;
             }
-            if ok { out.push((self.base + va, buf)); }
+            if any_read { out.push((sec_start, buf)); }
         }
         out
     }

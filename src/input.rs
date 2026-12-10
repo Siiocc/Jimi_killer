@@ -75,14 +75,16 @@ pub fn is_foreground(pid: u32) -> bool {
     }
 }
 
-/// F1..F6 rising edges
+/// Global hotkey rising edges: [0]=F1, [1]=F2, [2]=F10, [3]=F4, [4]=F5, [5]=F6
+const HOTKEY_VKS: [i32; 6] = [0x70, 0x71, 0x79, 0x73, 0x74, 0x75];
+
 #[derive(Default)]
 pub struct HotkeyEdges { prev: [bool; 6] }
 impl HotkeyEdges {
     pub fn poll(&mut self) -> [bool; 6] {
         let mut out = [false; 6];
-        for i in 0..6 {
-            let down = unsafe { GetAsyncKeyState(0x70 + i as i32) } as u16 & 0x8000 != 0;
+        for (i, &vk) in HOTKEY_VKS.iter().enumerate() {
+            let down = unsafe { GetAsyncKeyState(vk) } as u16 & 0x8000 != 0;
             out[i] = down && !self.prev[i];
             self.prev[i] = down;
         }
