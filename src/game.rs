@@ -87,8 +87,9 @@ pub struct Game {
     /// 0x1000 item buf, 0x1400 relic buf,
     /// 0x2000 auto-deflect, 0x2400 rune-mul hook, 0x2600 fly-mode hook
     pub scratch: usize,
+    level_cap_cache: Option<(std::time::Instant, Option<i32>)>,
     tls_set: usize,
-    atk_backup: HashMap<&'static str, Vec<(usize, Vec<u8>, Vec<u8>)>>,
+    atk_backup: HashMap<&'static str, Vec<AtkRow>>,
     deflect_hooked: bool,
     rune_hooked: bool,
     fly_hooked: bool,
@@ -167,6 +168,58 @@ pub fn resolve(scan: impl Fn(&str) -> Option<usize>, read_i32: impl Fn(usize) ->
     (b, missing)
 }
 
+/// Original bytes of one AtkParam row: (row address, +0x3E..+0x5A, +0x186..+0x18A)
+type AtkRow = (usize, [u8; 0x1C], [u8; 4]);
+/// Bytes of an AtkParam row we need (row stride is 0x1D0).
+const ATK_ROW_LEN: usize = 0x18A;
+
+/// Read all rows as ONE block. Never write AtkParam row by row: WriteProcessMemory queries the whole
+/// memory region on every call, so the cost per call grows with the region (~0.5 ms at 256 MB, ~9 ms at 1 GB)
+/// and 16k+ rows freeze the trainer for minutes. One bulk write takes milliseconds.
+fn read_rows_image(p: &Process, rows: &[usize]) -> Result<(usize, Vec<u8>), String> {
+    let (Some(&lo), Some(&hi)) = (rows.iter().min(), rows.iter().max()) else { return Err("参数表是空的（进入游戏后再试）".into()) };
+    let len = hi - lo + ATK_ROW_LEN;
+    if len > 64 << 20 { return Err("参数表布局异常，已取消修改".into()); }
+    let img = p.read_bytes(lo, len).ok_or("读取参数表失败")?;
+    Ok((lo, img))
+}
+
+fn scale_rows(start: usize, img: &mut [u8], rows: &[usize], factor: f32, corrections: bool) -> Vec<AtkRow> {
+    // rows may share data: scale each address once
+    let mut rows = rows.to_vec();
+    rows.sort_unstable();
+    rows.dedup();
+    rows.into_iter().map(|addr| {
+        let r = &mut img[addr - start..addr - start + ATK_ROW_LEN];
+        let old = (addr, r[0x3E..0x5A].try_into().unwrap(), r[0x186..0x18A].try_into().unwrap());
+        let mut set = |o: usize| {
+            let v = u16::from_le_bytes([r[o], r[o + 1]]);
+            if v > 0 {
+                let n = (v as f32 * factor).round().clamp(1.0, 65535.0) as u16;
+                r[o..o + 2].copy_from_slice(&n.to_le_bytes());
+            }
+        };
+        if corrections { for o in [0x3E, 0x40, 0x42, 0x44, 0x186] { set(o); } }
+        for o in [0x50, 0x52, 0x54, 0x56, 0x188] { set(o); }
+        old
+    }).collect()
+}
+
+fn unscale_rows(start: usize, img: &mut [u8], bk: &[AtkRow]) {
+    for (addr, a, d) in bk {
+        let o = addr - start;
+        img[o + 0x3E..o + 0x5A].copy_from_slice(a);
+        img[o + 0x186..o + 0x18A].copy_from_slice(d);
+    }
+}
+
+/// Level cap = highest HeroStatusParam breakpoint (vanilla 15, HajimiMod 30). None if the data looks wrong.
+fn hero_level_cap(levels: &[u16]) -> Option<i32> {
+    let max = *levels.iter().max()?;
+    let sane = levels.contains(&1) && levels.contains(&15) && !levels.contains(&0) && max <= 99;
+    sane.then_some(max as i32)
+}
+
 impl Game {
     pub fn attach() -> Result<Game, String> {
         let p = Process::open(EXE)?;
@@ -180,6 +233,7 @@ impl Game {
         let scratch = p.alloc(0x4000).ok_or("在游戏里分配内存失败")?;
         Ok(Game {
             p, b, missing, scratch,
+            level_cap_cache: None,
             tls_set: kernel_proc("kernel32.dll", "TlsSetValue"),
             atk_backup: HashMap::new(),
             deflect_hooked: false,
@@ -380,13 +434,28 @@ impl Game {
     // ---------- level & currency ----------
     fn pgd(&self) -> Option<usize> { self.p.ptr(self.b.game_data_man).and_then(|g| self.p.ptr(g + 8)) }
     pub fn level(&self) -> Option<i32> { self.p.r(self.pgd()? + 0x68) }
-    pub fn set_level(&self, target: i32) -> Result<i32, String> {
+    /// None while the params are not loaded yet (retried every 2 s).
+    pub fn level_cap(&mut self) -> Option<i32> {
+        if let Some((at, cap)) = self.level_cap_cache {
+            if cap.is_some() || at.elapsed().as_secs() < 2 { return cap; }
+        }
+        let cap = self.param_table("HeroStatusParam").and_then(|table| {
+            let levels = self.param_rows(table).into_iter()
+                .map(|(_, row)| self.p.r::<u16>(row.checked_add(4)?))
+                .collect::<Option<Vec<_>>>()?;
+            hero_level_cap(&levels)
+        });
+        self.level_cap_cache = Some((std::time::Instant::now(), cap));
+        cap
+    }
+
+    pub fn set_level(&mut self, target: i32) -> Result<i32, String> {
         if !self.has(&["SetLevel", "SyncLevel", "UpdateEquip", "SyncChrStats", "TlsIndex", "TlsDefaultCtx"]) {
             return Err("修改等级所需特征码缺失".into());
         }
         let pgd = self.pgd().ok_or("还没进入游戏（读不到角色数据）")?;
         if self.player().is_none() { return Err("还没进入地图".into()); }
-        let lv = target.clamp(1, 15);
+        let lv = target.clamp(1, self.level_cap().unwrap_or(15));
         let stub = self.scratch + 0x900;
         let code = Asm::set_level(
             self.tls_set,
@@ -631,31 +700,29 @@ impl Game {
 
     /// pc: multiply player attacks (corrections + flat); npc: scale enemy flat attack
     pub fn atk_scale(&mut self, tag: &'static str, param: &str, factor: f32, corrections: bool) -> Result<usize, String> {
-        self.atk_restore(tag);
+        self.atk_restore(tag)?;
         let t = self.param_table(param).ok_or(format!("找不到参数表 {param}（进入游戏后再试）"))?;
-        let mut bk = vec![];
-        let sc = |v: u16| -> u16 { ((v as f32 * factor).round()).clamp(1.0, 65535.0) as u16 };
-        for (_, addr) in self.param_rows(t) {
-            let (Some(mut a), Some(mut d)) = (self.p.read_bytes(addr + 0x3E, 0x1C), self.p.read_bytes(addr + 0x186, 4)) else { continue };
-            bk.push((addr, a.clone(), d.clone()));
-            let set = |buf: &mut Vec<u8>, o: usize| {
-                let v = u16::from_le_bytes([buf[o], buf[o + 1]]);
-                if v > 0 { buf[o..o + 2].copy_from_slice(&sc(v).to_le_bytes()); }
-            };
-            if corrections { for o in [0, 2, 4, 6] { set(&mut a, o); } set(&mut d, 0); }
-            for o in [0x12, 0x14, 0x16, 0x18] { set(&mut a, o); }
-            set(&mut d, 2);
-            self.p.write_bytes(addr + 0x3E, &a);
-            self.p.write_bytes(addr + 0x186, &d);
-        }
+        let rows: Vec<usize> = self.param_rows(t).into_iter().map(|r| r.1).collect();
+        let (start, mut img) = read_rows_image(&self.p, &rows)?;
+        let bk = scale_rows(start, &mut img, &rows, factor, corrections);
         let n = bk.len();
+        let ok = self.p.write_bytes(start, &img);
+        // keep the backup even on failure: part of the table may already be modified
         self.atk_backup.insert(tag, bk);
+        if !ok {
+            let _ = self.atk_restore(tag);
+            return Err(format!("写入参数表 {param} 失败"));
+        }
         Ok(n)
     }
-    pub fn atk_restore(&mut self, tag: &str) {
-        if let Some(bk) = self.atk_backup.remove(tag) {
-            for (addr, a, d) in bk { self.p.write_bytes(addr + 0x3E, &a); self.p.write_bytes(addr + 0x186, &d); }
-        }
+    pub fn atk_restore(&mut self, tag: &str) -> Result<(), String> {
+        let Some(bk) = self.atk_backup.get(tag) else { return Ok(()) };
+        let rows: Vec<usize> = bk.iter().map(|r| r.0).collect();
+        let (start, mut img) = read_rows_image(&self.p, &rows)?;
+        unscale_rows(start, &mut img, bk);
+        if !self.p.write_bytes(start, &img) { return Err("还原参数表失败".into()); }
+        self.atk_backup.remove(tag);
+        Ok(())
     }
     // ---------- hitbox-triggered zero-key auto-deflect ----------
     pub fn set_auto_deflect(&mut self, on: bool, deflect_unblockable: bool) -> Result<(), String> {
@@ -718,8 +785,8 @@ impl Game {
         self.maintain_twiggy_tear(false);
         self.disarm_auto_revive();
         self.no_goods_consume(false);
-        self.atk_restore("pc");
-        self.atk_restore("npc");
+        let _ = self.atk_restore("pc");
+        let _ = self.atk_restore("npc");
         self.no_damage(false);
     }
 
@@ -1009,6 +1076,54 @@ fn effect_cap(id: i32) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hero_level_breakpoints() {
+        assert_eq!(hero_level_cap(&[1, 2, 12, 15]), Some(15));
+        assert_eq!(hero_level_cap(&[1, 2, 12, 15, 26, 30, 1, 12]), Some(30));
+        for levels in [&[][..], &[30], &[1, 2, 12], &[0, 1, 15, 30], &[1, 2, 12, 15, 26, 30, u16::MAX]] {
+            assert_eq!(hero_level_cap(levels), None);
+        }
+    }
+
+    /// Enemy-attack scaling through the real Process API, on a table inside a 256 MB region
+    /// (the old row-by-row writes needed ~18 s here).
+    #[test]
+    fn atk_scale_bulk_is_fast_and_reversible() {
+        const N: usize = 16687;
+        const STRIDE: usize = 0x1D0;
+        let exe = std::env::current_exe().unwrap();
+        let p = Process::open(exe.file_name().unwrap().to_str().unwrap()).unwrap();
+        let mem = p.alloc(256 << 20).unwrap();
+        assert!(p.write_bytes(mem, &vec![1u8; 256 << 20])); // commit every page
+        let orig: Vec<u8> = (0..N * STRIDE).map(|i| (i * 31 % 251) as u8).collect();
+        assert!(p.write_bytes(mem, &orig));
+        let rows: Vec<usize> = (0..N).rev().map(|i| mem + i * STRIDE).chain([mem]).collect(); // unordered + one duplicate
+
+        let t = std::time::Instant::now();
+        let (start, mut img) = read_rows_image(&p, &rows).unwrap();
+        let bk = scale_rows(start, &mut img, &rows, 0.5, false);
+        assert!(p.write_bytes(start, &img));
+        let took = t.elapsed();
+        println!("apply {took:?}");
+        assert!(took.as_secs_f32() < 1.0);
+        assert_eq!(bk.len(), N);
+
+        let now = p.read_bytes(mem, orig.len()).unwrap();
+        let scaled = [0x50, 0x52, 0x54, 0x56, 0x188];
+        for i in 0..N * STRIDE {
+            let f = i % STRIDE & !1;
+            if !scaled.contains(&f) { assert_eq!(now[i], orig[i], "touched +{f:#x}"); continue; }
+            let o = i & !1;
+            let (w, g) = (u16::from_le_bytes([orig[o], orig[o + 1]]), u16::from_le_bytes([now[o], now[o + 1]]));
+            assert_eq!(g, if w == 0 { 0 } else { (w as f32 * 0.5).round().max(1.0) as u16 });
+        }
+        let (start, mut img) = read_rows_image(&p, &rows).unwrap();
+        unscale_rows(start, &mut img, &bk);
+        assert!(p.write_bytes(start, &img));
+        assert!(p.read_bytes(mem, orig.len()).unwrap() == orig);
+        p.free(mem);
+    }
     /// RTTI lookup used by the boss summon must find CSDebugChrCreator's vtable (RVA 0x2C1CBE0 in 1.03.3).
     #[test]
     fn debug_creator_vtable_on_disk_exe() {

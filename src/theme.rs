@@ -13,7 +13,7 @@ pub const VIOLET: Color32 = Color32::from_rgb(0x9E, 0x52, 0xF5);   // deep eclip
 pub const COLD: Color32 = Color32::from_rgb(0x8A, 0x9B, 0xF2);     // celestial indigo (--cold)
 pub const TEXT: Color32 = Color32::from_rgb(0xED, 0xE4, 0xFA);     // --ink
 pub const DIM: Color32 = Color32::from_rgb(0xB9, 0xAE, 0xD3);      // --ink2
-pub const MUTED: Color32 = Color32::from_rgb(0x7D, 0x73, 0x96);    // --ink3
+pub const MUTED: Color32 = Color32::from_rgb(0x9A, 0x8F, 0xB4);    // --ink3 (readable on glass)
 pub const GOOD: Color32 = Color32::from_rgb(0x7E, 0xE6, 0xD6);     // sap-cyan glow
 pub const BAD: Color32 = Color32::from_rgb(0xFF, 0x6A, 0x86);      // crimson-rose
 pub const GOLD: Color32 = Color32::from_rgb(0xF5, 0xC8, 0x4C);     // favorite star gold
@@ -63,19 +63,6 @@ pub fn chamfer_tl_br(r: Rect, c: f32) -> Vec<Pos2> {
     ]
 }
 
-/// Chamfered polygon with top-right & bottom-left corners cut by `c` px (matches `.chap-tab`).
-pub fn chamfer_tr_bl(r: Rect, c: f32) -> Vec<Pos2> {
-    let c = c.min(r.width() * 0.35).min(r.height() * 0.45);
-    vec![
-        Pos2::new(r.left(), r.top()),
-        Pos2::new(r.right() - c, r.top()),
-        Pos2::new(r.right(), r.top() + c),
-        Pos2::new(r.right(), r.bottom()),
-        Pos2::new(r.left() + c, r.bottom()),
-        Pos2::new(r.left(), r.bottom() - c),
-    ]
-}
-
 fn font_candidates() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA") {
@@ -109,14 +96,14 @@ pub fn apply(ctx: &egui::Context) {
     let mut style = (*ctx.global_style()).clone();
     style.text_styles = [
         (TextStyle::Heading, FontId::proportional(23.0)),
-        (TextStyle::Body, FontId::proportional(18.5)),
-        (TextStyle::Button, FontId::proportional(17.5)),
+        (TextStyle::Body, FontId::proportional(16.5)),
+        (TextStyle::Button, FontId::proportional(16.0)),
         (TextStyle::Small, FontId::proportional(14.5)),
         (TextStyle::Monospace, FontId::monospace(16.0)),
     ].into();
-    style.spacing.item_spacing = egui::vec2(10.0, 8.0);
+    style.spacing.item_spacing = egui::vec2(8.0, 7.0);
     style.spacing.button_padding = egui::vec2(13.0, 5.0);
-    style.spacing.interact_size = egui::vec2(44.0, 32.0);
+    style.spacing.interact_size = egui::vec2(44.0, 30.0);
     style.spacing.icon_width = 20.0;
     style.spacing.icon_width_inner = 11.0;
     style.spacing.combo_height = 480.0;
@@ -191,216 +178,16 @@ impl Background {
             u = egui::Rangef::new((1.0 - k) / 2.0, (1.0 + k) / 2.0);
         }
         let uv = Rect::from_x_y_ranges(u, v);
-        // Slightly muted art so the luminous purple eclipse & tree breathe cleanly behind obsidian glass
-        p.image(self.tex.id(), rect, uv, Color32::from_rgba_unmultiplied(255, 255, 255, 195));
-
-        // Subtle atmospheric veil matching `.backdrop::after`
-        p.rect_filled(rect, 0.0, Color32::from_rgba_premultiplied(5, 3, 12, 132));
-
-        // Soft ambient violet/cold corner halos
-        let top_glow = Pos2::new(rect.center().x, rect.top() + rect.height() * 0.12);
-        p.circle_filled(top_glow, rect.width() * 0.36, rgba(ACCENT, 16));
-        let side_glow = Pos2::new(rect.right() - rect.width() * 0.14, rect.bottom() - rect.height() * 0.22);
-        p.circle_filled(side_glow, rect.width() * 0.30, rgba(COLD, 14));
-
-        // Edge vignette darkening toward #040208
-        let edge_h = rect.height() * 0.24;
-        let edge_w = rect.width() * 0.14;
-        for step in 0..4 {
-            let frac = (step + 1) as f32 / 4.0;
-            let a = (24.0 * frac) as u8;
-            let h = edge_h * (1.0 - frac * 0.72);
-            let w = edge_w * (1.0 - frac * 0.72);
-            p.rect_filled(Rect::from_min_max(rect.min, Pos2::new(rect.right(), rect.top() + h)), 0.0, rgba(VOID_BG, a));
-            p.rect_filled(Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - h), rect.max), 0.0, rgba(VOID_BG, a + 10));
-            p.rect_filled(Rect::from_min_max(rect.min, Pos2::new(rect.left() + w, rect.bottom())), 0.0, rgba(VOID_BG, a));
-            p.rect_filled(Rect::from_min_max(Pos2::new(rect.right() - w, rect.top()), rect.max), 0.0, rgba(VOID_BG, a));
-        }
+        p.image(self.tex.id(), rect, uv, Color32::from_rgba_unmultiplied(255, 255, 255, 205));
+        p.rect_filled(rect, 0.0, Color32::from_rgba_premultiplied(4, 2, 10, 96));
     }
-}
-
-/// Ornamental curved sigil flourish beneath the centered title (mirrors `.title .sig` in physics-void-vortex).
-pub fn paint_title_sigil(ui: &mut egui::Ui, width: f32) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(width, 16.0), Sense::hover());
-    let p = ui.painter();
-    let cy = rect.center().y;
-    let cx = rect.center().x;
-    let half = (width * 0.5).min(150.0);
-
-    // Subtle glowing left/right waves
-    let mut left_pts = Vec::with_capacity(25);
-    let mut right_pts = Vec::with_capacity(25);
-    for i in 0..=24 {
-        let t = i as f32 / 24.0;
-        let x_off = 12.0 + t * (half - 12.0);
-        let y_wave = (t * std::f32::consts::PI * 2.0).sin() * 3.2 * (1.0 - t * 0.65);
-        left_pts.push(Pos2::new(cx - x_off, cy + y_wave));
-        right_pts.push(Pos2::new(cx + x_off, cy - y_wave));
-    }
-    p.add(Shape::line(left_pts.clone(), Stroke::new(3.0, rgba(ACCENT, 45))));
-    p.add(Shape::line(right_pts.clone(), Stroke::new(3.0, rgba(ACCENT, 45))));
-    p.add(Shape::line(left_pts, Stroke::new(1.3, rgba(ORCHID, 195))));
-    p.add(Shape::line(right_pts, Stroke::new(1.3, rgba(ORCHID, 195))));
-
-    // Center diamond sigil
-    let d = 4.5;
-    let diamond = vec![
-        Pos2::new(cx, cy - d),
-        Pos2::new(cx + d, cy),
-        Pos2::new(cx, cy + d),
-        Pos2::new(cx - d, cy),
-    ];
-    p.circle_filled(Pos2::new(cx, cy), 8.0, rgba(ACCENT, 45));
-    p.add(Shape::convex_polygon(diamond, ORCHID, Stroke::NONE));
-}
-
-/// Void-Yggdrasil obsidian glass card with chamfered TL/BR corners, hairline rim & top accent bar.
-pub fn card_tagged<R>(ui: &mut egui::Ui, tag: &str, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    let bg_idx = ui.painter().add(Shape::Noop);
-    let inner = egui::Frame::new()
-        .fill(Color32::TRANSPARENT)
-        .inner_margin(egui::Margin { left: 18, right: 18, top: 14, bottom: 15 })
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            if !title.is_empty() || !tag.is_empty() {
-                ui.horizontal(|ui| {
-                    if !tag.is_empty() {
-                        ui.label(egui::RichText::new(tag).size(13.5).color(ACCENT).monospace());
-                        ui.label(egui::RichText::new("·").size(13.5).color(MUTED));
-                    }
-                    if !title.is_empty() {
-                        ui.label(egui::RichText::new(title).size(20.5).strong().color(TEXT));
-                    }
-                });
-                ui.add_space(4.0);
-                // Crisp hairline rule with subtle luminous left highlight
-                let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 2.0), Sense::hover());
-                let p = ui.painter();
-                p.line_segment([r.left_center(), r.right_center()], Stroke::new(1.0, line_color(44)));
-                p.line_segment(
-                    [r.left_center(), Pos2::new(r.left() + (r.width() * 0.22).min(140.0), r.center().y)],
-                    Stroke::new(1.6, rgba(ACCENT, 190)),
-                );
-                ui.add_space(6.0);
-            }
-            add(ui)
-        });
-    let rect = inner.response.rect;
-    let poly = chamfer_tl_br(rect, 13.0);
-    let mut shapes = Vec::with_capacity(5);
-    // Soft outer void shadow
-    shapes.push(Shape::convex_polygon(
-        chamfer_tl_br(rect.expand(1.5), 14.0),
-        rgba(VOID_BG, 100),
-        Stroke::NONE,
-    ));
-    // Main obsidian glass body + hairline lavender border
-    shapes.push(Shape::convex_polygon(poly, glass(202), Stroke::new(1.1, line_color(62))));
-    // Subtle luminous corner bevel highlight (top-left chamfer + top edge accent)
-    let c = 13.0f32.min(rect.width() * 0.35).min(rect.height() * 0.45);
-    shapes.push(Shape::line_segment(
-        [Pos2::new(rect.left(), rect.top() + c), Pos2::new(rect.left() + c, rect.top())],
-        Stroke::new(1.8, rgba(ORCHID, 190)),
-    ));
-    shapes.push(Shape::line_segment(
-        [Pos2::new(rect.left() + c, rect.top()), Pos2::new(rect.left() + c + (rect.width() * 0.28).min(180.0), rect.top())],
-        Stroke::new(1.5, rgba(ACCENT, 165)),
-    ));
-    // Bottom-right subtle cold indigo corner tick
-    shapes.push(Shape::line_segment(
-        [Pos2::new(rect.right(), rect.bottom() - c), Pos2::new(rect.right() - c, rect.bottom())],
-        Stroke::new(1.5, rgba(COLD, 150)),
-    ));
-    ui.painter().set(bg_idx, Shape::Vec(shapes));
-    inner.inner
-}
-
-/// Chamfered navigation tab card (mirrors `.chap-tab` in physics-void-vortex).
-pub fn nav_tab(ui: &mut egui::Ui, num: &str, title: &str, sub: &str, active: bool) -> egui::Response {
-    let desired = Vec2::new(ui.available_width(), 64.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    let hovered = resp.hovered();
-    let p = ui.painter();
-    let poly = chamfer_tr_bl(rect, 12.0);
-
-    if active {
-        // Outer soft bloom
-        p.add(Shape::convex_polygon(
-            chamfer_tr_bl(rect.expand(2.0), 13.0),
-            rgba(ACCENT, 42),
-            Stroke::NONE,
-        ));
-    }
-
-    let fill = if active {
-        Color32::from_rgba_premultiplied(36, 16, 62, 224)
-    } else if hovered {
-        Color32::from_rgba_premultiplied(24, 13, 42, 215)
-    } else {
-        glass(198)
-    };
-    let border = if active {
-        Stroke::new(1.5, ACCENT)
-    } else if hovered {
-        Stroke::new(1.2, rgba(ACCENT, 180))
-    } else {
-        Stroke::new(1.0, line_color(52))
-    };
-    p.add(Shape::convex_polygon(poly, fill, border));
-
-    // Top luminous accent strip on active tab
-    if active {
-        p.line_segment(
-            [Pos2::new(rect.left() + 1.0, rect.top() + 1.0), Pos2::new(rect.right() - 12.0, rect.top() + 1.0)],
-            Stroke::new(2.0, ORCHID),
-        );
-    }
-
-    // Text layout inside tab
-    let pad_x = 12.0;
-    let num_col = if active { ORCHID } else { ACCENT };
-    p.text(
-        Pos2::new(rect.left() + pad_x, rect.top() + 8.0),
-        egui::Align2::LEFT_TOP,
-        num,
-        FontId::monospace(12.0),
-        num_col,
-    );
-    if active {
-        let dc = Pos2::new(rect.right() - 20.0, rect.top() + 14.0);
-        let d = 4.0;
-        let diamond = vec![
-            Pos2::new(dc.x, dc.y - d),
-            Pos2::new(dc.x + d, dc.y),
-            Pos2::new(dc.x, dc.y + d),
-            Pos2::new(dc.x - d, dc.y),
-        ];
-        p.circle_filled(dc, 7.0, rgba(ACCENT, 55));
-        p.add(Shape::convex_polygon(diamond, ORCHID, Stroke::NONE));
-    }
-    p.text(
-        Pos2::new(rect.left() + pad_x, rect.top() + 23.0),
-        egui::Align2::LEFT_TOP,
-        title,
-        FontId::proportional(18.0),
-        if active || hovered { Color32::WHITE } else { TEXT },
-    );
-    p.text(
-        Pos2::new(rect.left() + pad_x, rect.bottom() - 8.0),
-        egui::Align2::LEFT_BOTTOM,
-        sub,
-        FontId::proportional(12.5),
-        if active { DIM } else { MUTED },
-    );
-
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Chamfered button matching `.ibtn` / `.ibtn.primary` from physics-void-vortex.
 pub fn chamfer_btn(ui: &mut egui::Ui, text: &str, primary: bool, min_size: Vec2) -> egui::Response {
-    let font = FontId::proportional(if primary { 18.5 } else { 16.5 });
+    let font = FontId::proportional(if primary { 17.0 } else { 15.5 });
     let galley = ui.painter().layout_no_wrap(text.to_string(), font, Color32::WHITE);
-    let size = Vec2::new((galley.size().x + 28.0).max(min_size.x), (galley.size().y + 12.0).max(min_size.y));
+    let size = Vec2::new((galley.size().x + 20.0).max(min_size.x), (galley.size().y + 6.0).max(min_size.y));
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     let hovered = resp.hovered();
     let down = resp.is_pointer_button_down_on();
@@ -438,22 +225,25 @@ pub fn chamfer_btn(ui: &mut egui::Ui, text: &str, primary: bool, min_size: Vec2)
     };
 
     p.add(Shape::convex_polygon(chamfer_tl_br(rect, c), fill, stroke));
-    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(if primary { 18.5 } else { 16.5 }), text_col);
+    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(if primary { 17.0 } else { 15.5 }), text_col);
     p.galley(rect.center() - galley.size() * 0.5, galley, text_col);
     resp.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 /// Animated left-right capsule toggle slider (click-triggered, no drag required).
 pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
-    let desired = Vec2::new(54.0, 28.0);
-    let (rect, mut resp) = ui.allocate_exact_size(desired, Sense::click());
+    let (rect, mut resp) = ui.allocate_exact_size(Vec2::new(46.0, 24.0), Sense::click());
     if resp.clicked() {
         *on = !*on;
         resp.mark_changed();
     }
+    switch_at(ui, rect, resp.id, *on, resp.hovered());
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+}
 
-    let t = ui.ctx().animate_bool_with_time(resp.id, *on, 0.14);
-    let hovered = resp.hovered();
+/// Paint the animated switch into `rect` (for rows that handle the click themselves).
+pub fn switch_at(ui: &egui::Ui, rect: Rect, id: egui::Id, on: bool, hovered: bool) {
+    let t = ui.ctx().animate_bool_with_time(id, on, 0.14);
     let p = ui.painter();
     let radius = rect.height() * 0.5;
 
@@ -526,6 +316,193 @@ pub fn toggle_switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
     if t > 0.2 {
         p.circle_filled(knob_center, 3.0, rgba(ACCENT, (150.0 * t) as u8));
     }
+}
 
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+// ---------- layout primitives ----------
+
+fn glass_shape(rect: Rect) -> Shape {
+    let c = 12.0;
+    Shape::Vec(vec![
+        Shape::convex_polygon(chamfer_tl_br(rect, c), glass(214), Stroke::new(1.0, line_color(46))),
+        Shape::line_segment(
+            [Pos2::new(rect.left(), rect.top() + c), Pos2::new(rect.left() + c, rect.top())],
+            Stroke::new(1.6, rgba(ORCHID, 170)),
+        ),
+    ])
+}
+
+/// Child ui filling `rect` with the given vertical layout, clipped to it.
+pub fn area(ui: &mut egui::Ui, rect: Rect, salt: &str) -> egui::Ui {
+    let mut c = ui.new_child(egui::UiBuilder::new().id_salt(salt).max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+    c.set_clip_rect(rect.expand(3.0).intersect(ui.clip_rect()));
+    c
+}
+
+/// Glass pane of a fixed size (full-height columns).
+pub fn pane(ui: &mut egui::Ui, rect: Rect, salt: &str) -> egui::Ui {
+    ui.painter().add(glass_shape(rect));
+    area(ui, rect.shrink2(Vec2::new(14.0, 12.0)), salt)
+}
+
+/// Glass card that grows with its content.
+pub fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let bg = ui.painter().add(Shape::Noop);
+    let inner = egui::Frame::new().inner_margin(egui::Margin::symmetric(14, 12)).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        heading(ui, title);
+        ui.add_space(2.0);
+        add(ui)
+    });
+    ui.painter().set(bg, glass_shape(inner.response.rect));
+    inner.inner
+}
+
+pub fn heading(ui: &mut egui::Ui, title: &str) {
+    ui.label(egui::RichText::new(title).size(18.5).color(ORCHID));
+}
+pub fn note(ui: &mut egui::Ui, text: impl Into<String>) {
+    ui.label(egui::RichText::new(text).size(14.0).color(MUTED));
+}
+
+/// Split the remaining space of `ui` into (body, footer of height `h`), so main actions stay visible.
+pub fn split_footer(ui: &mut egui::Ui, h: f32) -> (egui::Ui, egui::Ui) {
+    let r = ui.available_rect_before_wrap();
+    let y = r.bottom() - h;
+    ui.painter().line_segment([Pos2::new(r.left(), y), Pos2::new(r.right(), y)], Stroke::new(1.0, line_color(40)));
+    let body = area(ui, Rect::from_min_max(r.min, Pos2::new(r.right(), y - 8.0)), "body");
+    let foot = area(ui, Rect::from_min_max(Pos2::new(r.left(), y + 10.0), r.max), "foot");
+    (body, foot)
+}
+
+/// One line of text cut with "…" at `max_w`.
+pub fn elided(p: &egui::Painter, text: &str, size: f32, color: Color32, max_w: f32) -> Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), FontId::proportional(size), color);
+    job.wrap.max_width = max_w.max(8.0);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    p.layout_job(job)
+}
+
+#[derive(Default)]
+pub struct Row<'a> {
+    pub title: &'a str,
+    pub meta: &'a str,
+    pub selected: bool,
+    pub indent: f32,
+    pub color: Option<Color32>,
+    /// colored dot before the title
+    pub dot: Option<Color32>,
+    /// favorite star before the title
+    pub star: Option<bool>,
+    /// expand arrow before the title
+    pub open: Option<bool>,
+}
+pub const ROW_H: f32 = 32.0;
+
+/// Full-width clickable list row. Returns (row clicked, star clicked).
+pub fn list_row(ui: &mut egui::Ui, row: Row) -> (bool, bool) {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), ROW_H), Sense::click());
+    let mut x = rect.left() + 10.0 + row.indent;
+    let cy = rect.center().y;
+    let star = row.star.map(|on| {
+        let r = Rect::from_center_size(Pos2::new(x + 8.0, cy), Vec2::new(26.0, ROW_H));
+        let sr = ui.interact(r, resp.id.with("star"), Sense::click()).on_hover_text(if on { "取消收藏" } else { "加入收藏" });
+        (on, r.center(), sr)
+    });
+    if !ui.is_rect_visible(rect) { return (false, false); }
+    let p = ui.painter();
+    let hovered = resp.hovered();
+    if row.selected {
+        p.rect(rect, 4.0, rgba(VIOLET, 118), Stroke::new(1.0, rgba(ORCHID, 150)), StrokeKind::Inside);
+    } else if hovered {
+        p.rect_filled(rect, 4.0, rgba(VIOLET, 48));
+    }
+    if let Some((on, c, sr)) = &star {
+        let col = if *on || sr.hovered() { GOLD } else { rgba(MUTED, 170) };
+        p.text(*c, egui::Align2::CENTER_CENTER, if *on { "★" } else { "☆" }, FontId::proportional(17.0), col);
+        x += 26.0;
+    }
+    if let Some(open) = row.open {
+        let c = Pos2::new(x + 7.0, cy);
+        let pts = if open {
+            vec![c + Vec2::new(-4.5, -2.5), c + Vec2::new(4.5, -2.5), c + Vec2::new(0.0, 3.5)]
+        } else {
+            vec![c + Vec2::new(-2.5, -4.5), c + Vec2::new(3.5, 0.0), c + Vec2::new(-2.5, 4.5)]
+        };
+        p.add(Shape::convex_polygon(pts, if hovered { ORCHID } else { MUTED }, Stroke::NONE));
+        x += 26.0;
+    }
+    if let Some(c) = row.dot {
+        p.circle_filled(Pos2::new(x + 6.0, cy), 5.5, c);
+        x += 22.0;
+    }
+    let mut right = rect.right() - 10.0;
+    if !row.meta.is_empty() {
+        let g = elided(p, row.meta, 14.0, if row.selected { DIM } else { MUTED }, rect.width() * 0.5);
+        right -= g.size().x;
+        p.galley(Pos2::new(right, cy - g.size().y * 0.5), g, MUTED);
+        right -= 12.0;
+    }
+    let col = row.color.unwrap_or(if row.selected { Color32::WHITE } else { TEXT });
+    let g = elided(p, row.title, 16.5, col, right - x);
+    p.galley(Pos2::new(x, cy - g.size().y * 0.5), g, col);
+    let star_clicked = star.is_some_and(|s| s.2.clicked());
+    let clicked = resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked();
+    (clicked && !star_clicked, star_clicked)
+}
+
+/// Sidebar entry; `badge` shows a small count on the right.
+pub fn nav_item(ui: &mut egui::Ui, title: &str, active: bool, badge: Option<String>) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 42.0), Sense::click());
+    let p = ui.painter();
+    let (fill, stroke) = if active {
+        (Color32::from_rgba_premultiplied(62, 26, 102, 235), Stroke::new(1.2, ACCENT))
+    } else if resp.hovered() {
+        (Color32::from_rgba_premultiplied(30, 16, 50, 210), Stroke::new(1.0, line_color(60)))
+    } else {
+        (Color32::TRANSPARENT, Stroke::NONE)
+    };
+    p.add(Shape::convex_polygon(chamfer_tl_br(rect, 9.0), fill, stroke));
+    let col = if active { Color32::WHITE } else if resp.hovered() { TEXT } else { DIM };
+    p.text(Pos2::new(rect.left() + 16.0, rect.center().y), egui::Align2::LEFT_CENTER, title, FontId::proportional(18.0), col);
+    if let Some(b) = badge {
+        let g = p.layout_no_wrap(b, FontId::proportional(13.5), VOID_BG);
+        let r = Rect::from_center_size(Pos2::new(rect.right() - 22.0, rect.center().y), Vec2::new((g.size().x + 12.0).max(20.0), 19.0));
+        p.rect_filled(r, 9.5, GOOD);
+        p.galley(r.center() - g.size() * 0.5, g, VOID_BG);
+    }
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
+}
+
+/// Thin labelled gauge for HP / FP / stamina.
+pub fn vital(ui: &mut egui::Ui, name: &str, cur: i32, max: i32, col: Color32) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 27.0), Sense::hover());
+    let p = ui.painter();
+    p.text(rect.left_top(), egui::Align2::LEFT_TOP, name, FontId::proportional(13.5), DIM);
+    p.text(rect.right_top(), egui::Align2::RIGHT_TOP, format!("{cur} / {max}"), FontId::proportional(13.5), TEXT);
+    let bar = Rect::from_min_max(Pos2::new(rect.left(), rect.bottom() - 5.0), Pos2::new(rect.right(), rect.bottom() - 1.0));
+    p.rect_filled(bar, 2.0, line_color(34));
+    let t = if max > 0 { (cur as f32 / max as f32).clamp(0.0, 1.0) } else { 0.0 };
+    if t > 0.0 { p.rect_filled(Rect::from_min_size(bar.min, Vec2::new(bar.width() * t, bar.height())), 2.0, col); }
+}
+
+/// Selectable filter chip.
+pub fn chip(ui: &mut egui::Ui, on: bool, text: &str, dot: Option<Color32>) -> bool {
+    let col = if on { Color32::WHITE } else { DIM };
+    let galley = ui.painter().layout_no_wrap(text.to_string(), FontId::proportional(15.5), col);
+    let dw = if dot.is_some() { 16.0 } else { 0.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new((galley.size().x + dw + 22.0).max(46.0), 30.0), Sense::click());
+    let p = ui.painter();
+    let (fill, stroke) = if on {
+        (Color32::from_rgba_premultiplied(76, 32, 126, 232), Stroke::new(1.2, ACCENT))
+    } else if resp.hovered() {
+        (Color32::from_rgba_premultiplied(36, 20, 62, 224), Stroke::new(1.0, rgba(ACCENT, 170)))
+    } else {
+        (glass(190), Stroke::new(1.0, line_color(44)))
+    };
+    p.add(Shape::convex_polygon(chamfer_tl_br(rect, 6.0), fill, stroke));
+    let x = rect.center().x - (galley.size().x + dw) * 0.5;
+    if let Some(c) = dot { p.circle_filled(Pos2::new(x + 5.0, rect.center().y), 5.0, c); }
+    p.galley(Pos2::new(x + dw, rect.center().y - galley.size().y * 0.5), galley, col);
+    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
 }

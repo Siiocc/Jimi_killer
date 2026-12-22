@@ -1,6 +1,6 @@
 [package]
 name = "jimi_killer"
-version = "1.5.1"
+version = "1.6.0"
 description = "Offline trainer for ELDEN RING NIGHTREIGN 1.03.3 (HajimiMod)"
 edition = "2021"
 

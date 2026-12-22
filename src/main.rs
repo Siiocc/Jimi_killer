@@ -6,6 +6,7 @@ mod input;
 mod mem;
 mod sound;
 mod theme;
+mod ui;
 
 use eframe::egui;
 use game::{Ally, Game, ItemReq, AUTO_SLOT};
@@ -464,11 +465,7 @@ fn worker(sh: Arc<Mutex<Shared>>) {
 
 fn onoff(b: bool) -> &'static str { if b { "开" } else { "关" } }
 
-use theme::{
-    card_tagged, chamfer_btn, chamfer_tl_br, glass, line_color, nav_tab, paint_title_sigil,
-    rgba, toggle_switch, ACCENT, BAD, DIM, GOLD, GOOD, MUTED, ORCHID, TEXT,
-};
-use eframe::egui::{Color32, FontId, RichText, Sense, Shape, Stroke, Vec2};
+use ui::RelicBrowser;
 
 #[derive(PartialEq, Clone, Copy)]
 enum Tab { Common, Item, Relic, Executor, Summon, About }
@@ -490,22 +487,6 @@ impl Picker {
     }
 }
 
-/// searchable dropdown row: label | search box | combo
-fn combo(ui: &mut egui::Ui, id: &str, label: &str, list: &List, p: &mut Picker, width: f32) {
-    p.refresh(list, id);
-    ui.horizontal(|ui| {
-        ui.add_sized([150.0, 34.0], egui::Label::new(RichText::new(label).color(DIM)));
-        ui.add(egui::TextEdit::singleline(&mut p.filter).hint_text("搜索").desired_width(110.0));
-        let cur = list.get(p.sel).map(|e| e.1.clone()).unwrap_or_default();
-        egui::ComboBox::from_id_salt(id).width(width).height(520.0).selected_text(cur).show_ui(ui, |ui| {
-            for &i in p.filtered.iter().take(400) {
-                ui.selectable_value(&mut p.sel, i, &list[i].1);
-            }
-            if p.filtered.len() > 400 { ui.label(format!("……还有 {} 项，请输入关键字缩小范围", p.filtered.len() - 400)); }
-        });
-    });
-}
-
 /// weapon browser: category → family → variant
 struct WeaponBrowser {
     cat: Option<String>,
@@ -515,9 +496,11 @@ struct WeaponBrowser {
     key: String,
     families: Vec<(i64, String, Vec<usize>)>,
     sel: Option<usize>,
+    /// expanded series
+    open: std::collections::HashSet<i64>,
 }
 impl WeaponBrowser {
-    fn new() -> Self { Self { cat: None, filter: String::new(), mod_only: false, fav_only: false, key: "\u{0}".into(), families: vec![], sel: None } }
+    fn new() -> Self { Self { cat: None, filter: String::new(), mod_only: false, fav_only: false, key: "\u{0}".into(), families: vec![], sel: None, open: Default::default() } }
     fn refresh(&mut self, ws: &[Weapon], favs: &BTreeSet<i64>, fav_ver: u64) {
         let key = format!("{:?}\u{1}{}\u{1}{}\u{1}{}\u{1}{}", self.cat, self.filter, self.mod_only, self.fav_only, if self.fav_only { fav_ver } else { 0 });
         if key == self.key { return; }
@@ -555,6 +538,9 @@ struct App {
     atk_on: bool,
     def_on: bool,
     rune_on: bool,
+    /// multiplier values currently written to the game
+    applied: [f32; 3],
+    log_open: bool,
     level_input: i32,
     remember: bool,
     last_saved: Option<config::SavedState>,
@@ -617,7 +603,7 @@ impl App {
         let mut app = App {
             sh, lists: load_lists(), bg: theme::Background::load(&cc.egui_ctx), tab: Tab::Common,
             atk_mul: init.atk_mul, def_mul: init.def_mul, rune_mul: init.rune_mul,
-            atk_on: init.atk_on, def_on: init.def_on, rune_on: init.rune_on,
+            atk_on: init.atk_on, def_on: init.def_on, rune_on: init.rune_on, applied: [0.0; 3], log_open: false,
             level_input: init.level_input,
             remember: init.remember, last_saved: Some(init.for_persistence()),
             binding_hotkey: None,
@@ -631,10 +617,11 @@ impl App {
         };
         if restored { app.sh.lock().unwrap().log("已自动恢复上次状态"); }
         match std::env::var("JIMI_TEST_TAB").as_deref() { // dev only
-            Ok("item") => { app.tab = Tab::Item; app.wb.cat = Some("刀".into()); }
+            Ok("item") => { app.tab = Tab::Item; app.wb.cat = Some("刀".into()); app.wb.sel = app.lists.weapons.iter().position(|w| w.cat == "刀"); if let Some(i) = app.wb.sel { app.wb.open.insert(app.lists.weapons[i].family); } }
             Ok("tal") => { app.tab = Tab::Item; app.cat = ItemCat::Talisman; }
             Ok("goods") => { app.tab = Tab::Item; app.cat = ItemCat::Goods; app.gb.cat = Some("投掷物".into()); }
-            Ok("relic") => app.tab = Tab::Relic,
+            Ok("relic") => { app.tab = Tab::Relic; app.rb.sel = Some(2); }
+            Ok("about") => app.tab = Tab::About,
             Ok("exec") => app.tab = Tab::Executor,
             Ok("summon") => { app.tab = Tab::Summon; app.boss_sel = Some(3); }
             _ => {}
@@ -731,22 +718,33 @@ impl App {
             }
         }
         if ok {
-            if self.atk_on {
-                let m = self.atk_mul;
-                let r = self.with_game(|g| g.atk_scale("pc", "AtkParam_Pc", m, true));
-                self.report(r, |n| format!("已恢复攻击倍率 ×{m}（{n} 行）"));
-            }
-            if self.def_on {
-                let m = self.def_mul;
-                let r = self.with_game(|g| g.atk_scale("npc", "AtkParam_Npc", 1.0 / m, false));
-                self.report(r, |n| format!("已恢复防御倍率 ÷{m}（{n} 行）"));
-            }
-            if self.rune_on {
-                let m = self.rune_mul;
-                let r = self.with_game(|g| g.set_rune_mul(true, m));
-                self.report(r, |_| format!("已恢复卢恩掉落倍率 ×{m}"));
+            for (k, on) in [self.atk_on, self.def_on, self.rune_on].into_iter().enumerate() {
+                if on { self.set_mul(k, true); }
             }
         }
+    }
+
+    /// Turn multiplier `k` (0 attack, 1 defense, 2 runes) on with its current value, or off. Returns success.
+    fn set_mul(&mut self, k: usize, on: bool) -> bool {
+        let m = [self.atk_mul, self.def_mul, self.rune_mul][k];
+        let name = ["攻击倍率 ×", "防御倍率 ÷", "卢恩倍率 ×"][k];
+        let connected = self.sh.lock().unwrap().game.is_some();
+        let ok = if !on && !connected { true } else {
+            let r = self.with_game(|g| match (k, on) {
+                (0, true) => g.atk_scale("pc", "AtkParam_Pc", m, true).map(drop),
+                (1, true) => g.atk_scale("npc", "AtkParam_Npc", 1.0 / m, false).map(drop),
+                (0, false) => g.atk_restore("pc"),
+                (1, false) => g.atk_restore("npc"),
+                (_, on) => g.set_rune_mul(on, if on { m } else { 1.0 }),
+            });
+            let ok = r.is_ok();
+            self.report(r, |_| if on { format!("{name}{m} 已生效") } else { format!("{}已还原", &name[..12]) });
+            ok
+        };
+        self.applied[k] = m;
+        let state = on && ok;
+        match k { 0 => self.atk_on = state, 1 => self.def_on = state, _ => self.rune_on = state }
+        ok
     }
 
     fn with_game<R>(&self, f: impl FnOnce(&mut Game) -> Result<R, String>) -> Result<R, String> {
@@ -765,100 +763,7 @@ impl eframe::App for App {
         let repaint_ms = if self.binding_hotkey.is_some() { 25 } else { 200 };
         ui.ctx().request_repaint_after(Duration::from_millis(repaint_ms));
         if let Some(bg) = &self.bg { bg.paint(ui); }
-        let (connected, pid, missing_cnt) = {
-            let s = self.sh.lock().unwrap();
-            (s.game.is_some(), s.game.as_ref().map(|g| g.p.pid).unwrap_or(0), s.game.as_ref().map(|g| g.missing.len()).unwrap_or(0))
-        };
-        egui::Panel::top("top").frame(egui::Frame::new().inner_margin(egui::Margin { left: 22, right: 22, top: 10, bottom: 8 })).show(ui, |ui| {
-            // Top bar matching `.top-bar` in physics-void-vortex
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("◆ Void Yggdrasil · 黑夜君临 1.03.3 · HajimiMod").size(14.5).italics().color(ORCHID));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if chamfer_btn(ui, "重新连接", false, Vec2::new(92.0, 30.0)).clicked() { self.connect(); }
-                    ui.add_space(6.0);
-                    let (dot_col, status_txt) = if connected && missing_cnt == 0 {
-                        (GOOD, format!("● 已连接 · PID {pid}"))
-                    } else if connected {
-                        (BAD, format!("▲ 已连接 · PID {pid}（缺 {missing_cnt} 项）"))
-                    } else {
-                        (BAD, "○ 未连接游戏".to_string())
-                    };
-                    egui::Frame::new()
-                        .fill(glass(190))
-                        .stroke(Stroke::new(1.0, rgba(dot_col, 110)))
-                        .corner_radius(3)
-                        .inner_margin(egui::Margin::symmetric(10, 4))
-                        .show(ui, |ui| {
-                            ui.label(RichText::new(status_txt).size(14.0).color(dot_col));
-                        });
-                });
-            });
-
-            // Centered luminous title + ornamental sigil wave (`.title` + `.sig`)
-            ui.vertical_centered(|ui| {
-                let title_font = FontId::proportional(32.0);
-                let title_str = "J I M I _ K I L L E R";
-                let galley = ui.painter().layout_no_wrap(title_str.into(), title_font.clone(), Color32::WHITE);
-                let (rect, _) = ui.allocate_exact_size(Vec2::new(galley.size().x + 24.0, galley.size().y + 4.0), Sense::hover());
-                let center = rect.center() - galley.size() * 0.5;
-                let p = ui.painter();
-                // Multi-pass soft violet bloom behind title (CSS text-shadow equivalent)
-                for (dx, dy, a) in [(-2.0, 0.0, 38), (2.0, 0.0, 38), (0.0, -2.0, 38), (0.0, 2.0, 38), (0.0, 0.0, 75)] {
-                    let g = p.layout_no_wrap(title_str.into(), title_font.clone(), rgba(ACCENT, a));
-                    p.galley(center + Vec2::new(dx, dy), g, rgba(ACCENT, a));
-                }
-                let main_g = p.layout_no_wrap(title_str.into(), title_font, Color32::from_rgb(0xF6, 0xEE, 0xFF));
-                p.galley(center, main_g, Color32::from_rgb(0xF6, 0xEE, 0xFF));
-                paint_title_sigil(ui, 280.0);
-            });
-
-            ui.add_space(4.0);
-
-            // 5-column chamfered `.chap-nav` tab bar
-            let tabs = [
-                (Tab::Common,   "01 · CORE",   "常 用",       "开关 · 一键通关 · 货币"),
-                (Tab::Item,     "02 · ARMORY", "物品 / 装备", "武器 · 护符 · 道具 · 收藏"),
-                (Tab::Relic,    "03 · RELICS", "遗 物",       "词条 · 深夜遗物注入"),
-                (Tab::Executor, "04 · PARRY",  "自动格挡",    "Hitbox 受击直触弹刀"),
-                (Tab::Summon,   "05 · ALLY",   "召唤 BOSS",   "召唤助战 · 策反敌人"),
-                (Tab::About,    "06 · CODEX",  "说 明",       "使用说明 · 特征码地址"),
-            ];
-            ui.columns(6, |cols| {
-                for (i, (t, num, name, sub)) in tabs.into_iter().enumerate() {
-                    if nav_tab(&mut cols[i], num, name, sub, self.tab == t).clicked() {
-                        self.tab = t;
-                    }
-                }
-            });
-        });
-        egui::Panel::bottom("log").resizable(true).default_size(116.0)
-            .frame(egui::Frame::new().inner_margin(egui::Margin { left: 22, right: 22, top: 4, bottom: 10 })).show(ui, |ui| {
-            let bg_idx = ui.painter().add(Shape::Noop);
-            let inner = egui::Frame::new().fill(Color32::TRANSPARENT).inner_margin(egui::Margin::symmetric(14, 8)).show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical().stick_to_bottom(true).auto_shrink([false, false]).show(ui, |ui| {
-                    for l in self.sh.lock().unwrap().log.iter() {
-                        ui.label(RichText::new(format!("› {l}")).size(15.0).color(DIM));
-                    }
-                });
-            });
-            let r = inner.response.rect;
-            ui.painter().set(bg_idx, Shape::convex_polygon(
-                chamfer_tl_br(r, 10.0),
-                glass(212),
-                Stroke::new(1.0, line_color(52)),
-            ));
-        });
-        egui::CentralPanel::default().frame(egui::Frame::new().inner_margin(egui::Margin { left: 22, right: 22, top: 4, bottom: 4 })).show(ui, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match self.tab {
-                Tab::Common => self.ui_common(ui),
-                Tab::Item => self.ui_item(ui),
-                Tab::Relic => self.ui_relic(ui),
-                Tab::Executor => self.ui_exec(ui),
-                Tab::Summon => self.ui_summon(ui),
-                Tab::About => self.ui_about(ui),
-            });
-        });
+        self.ui_shell(ui);
         self.sync_config();
     }
 
@@ -877,865 +782,8 @@ impl eframe::App for App {
     }
 }
 
-fn hotkey_badge(ui: &mut egui::Ui, vk: u16, idx: usize, binding: &mut Option<(usize, KeyCapture)>) {
-    let listening = binding.as_ref().map_or(false, |(b, _)| *b == idx);
-    let label = if listening {
-        "按任意键 (Esc取消/Del清除)".to_string()
-    } else {
-        input::vk_name(vk)
-    };
-    let font = FontId::monospace(14.5);
-    let galley = ui.painter().layout_no_wrap(label.clone(), font.clone(), Color32::WHITE);
-    let min_w = if listening { galley.size().x + 24.0 } else { (galley.size().x + 22.0).max(76.0) };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(min_w, 28.0), Sense::click());
-    let hovered = resp.hovered();
-    let p = ui.painter();
-
-    let (fill, stroke, text_col) = if listening {
-        (
-            Color32::from_rgba_premultiplied(76, 48, 16, 232),
-            Stroke::new(1.5, GOLD),
-            GOLD,
-        )
-    } else if hovered {
-        (
-            Color32::from_rgba_premultiplied(44, 22, 74, 228),
-            Stroke::new(1.2, ACCENT),
-            ORCHID,
-        )
-    } else if vk == 0 {
-        (glass(185), Stroke::new(1.0, line_color(40)), MUTED)
-    } else {
-        (glass(205), Stroke::new(1.0, rgba(ACCENT, 115)), ORCHID)
-    };
-
-    p.add(Shape::convex_polygon(chamfer_tl_br(rect, 6.0), fill, stroke));
-    let galley = p.layout_no_wrap(label, font, text_col);
-    p.galley(rect.center() - galley.size() * 0.5, galley, text_col);
-
-    let resp = resp
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text("点击自定义热键（Esc 取消，Delete / Backspace 清除绑定）");
-    if resp.clicked() {
-        if listening {
-            *binding = None;
-        } else {
-            *binding = Some((idx, KeyCapture::begin()));
-        }
-    }
-}
-
-fn toggle(ui: &mut egui::Ui, v: &mut bool, title: &str, sub: &str, key: &str) {
-    ui.horizontal(|ui| {
-        if toggle_switch(ui, v).changed() {
-            sound::play(*v);
-        }
-        ui.add_space(4.0);
-        ui.label(RichText::new(title).size(19.0).strong().color(if *v { Color32::WHITE } else { TEXT }));
-        ui.label(RichText::new(sub).size(15.5).color(DIM));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            egui::Frame::new()
-                .fill(glass(175))
-                .stroke(Stroke::new(1.0, line_color(44)))
-                .corner_radius(3)
-                .inner_margin(egui::Margin::symmetric(10, 3))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(key).size(14.0).color(MUTED).monospace());
-                });
-        });
-    });
-}
-
-fn toggle_hk(
-    ui: &mut egui::Ui,
-    v: &mut bool,
-    title: &str,
-    sub: &str,
-    vk: u16,
-    idx: usize,
-    binding: &mut Option<(usize, KeyCapture)>,
-) {
-    ui.horizontal(|ui| {
-        if toggle_switch(ui, v).changed() {
-            sound::play(*v);
-        }
-        ui.add_space(4.0);
-        ui.label(RichText::new(title).size(19.0).strong().color(if *v { Color32::WHITE } else { TEXT }));
-        ui.label(RichText::new(sub).size(15.5).color(DIM));
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            hotkey_badge(ui, vk, idx, binding);
-        });
-    });
-}
-
-impl App {
-    fn ui_common(&mut self, ui: &mut egui::Ui) {
-        let mut reset_hk = false;
-        card_tagged(ui, "01 · SWITCHES", "核心开关", |ui| {
-            let mut s = self.sh.lock().unwrap();
-            let hks = s.hotkeys;
-            toggle_hk(ui, &mut s.lock_hp, "锁血", "血量一直满", hks[HK_LOCK_HP], HK_LOCK_HP, &mut self.binding_hotkey);
-            toggle_hk(ui, &mut s.lock_fp, "锁蓝", "专注值（FP）一直满", hks[HK_LOCK_FP], HK_LOCK_FP, &mut self.binding_hotkey);
-            toggle_hk(ui, &mut s.lock_st, "锁绿", "精力（耐力）一直满", hks[HK_LOCK_ST], HK_LOCK_ST, &mut self.binding_hotkey);
-            toggle_hk(ui, &mut s.god, "无敌（无 Hitbox）", "取消受击判定：攻击直接穿过身体，不掉血、不硬直、不积异常（开着时自动格挡不会触发）", hks[HK_GOD], HK_GOD, &mut self.binding_hotkey);
-            toggle_hk(ui, &mut s.inf_skill, "无限大招 / 技艺", "大招槽始终满、技艺零冷却（含多段充能）", hks[HK_INF_SKILL], HK_INF_SKILL, &mut self.binding_hotkey);
-            toggle_hk(ui, &mut s.auto_revive, "倒地三秒复活", "单人/联机致命伤均进入倒地状态，3 秒后自动满血复活", hks[HK_REVIVE], HK_REVIVE, &mut self.binding_hotkey);
-            toggle_hk(ui, &mut s.inf_goods, "无限道具", "圣杯瓶、投掷物、增益道具、复活护符等使用不消耗", hks[HK_INF_GOODS], HK_INF_GOODS, &mut self.binding_hotkey);
-            toggle_hk(ui, &mut s.immune, "免疫异常", "毒 / 腐败 / 出血 / 死疫 / 冻伤 / 睡眠 / 发狂", hks[HK_IMMUNE], HK_IMMUNE, &mut self.binding_hotkey);
-            toggle_hk(ui, &mut s.twiggy_tear, "死亡不掉卢恩（细枝破露滴）", "附加「细枝破露滴」原生露滴效果与状态图标，死亡不掉卢恩与等级", hks[HK_TWIGGY], HK_TWIGGY, &mut self.binding_hotkey);
-            toggle_hk(ui, &mut s.fly_mode, "飞行模式", "无重力悬空（原生 WASD 水平移动），按住上升/下降热键自由升降", hks[HK_FLY], HK_FLY, &mut self.binding_hotkey);
-            ui.horizontal(|ui| {
-                ui.add_space(60.0);
-                ui.label(RichText::new("向上飞行").size(14.5).color(DIM));
-                hotkey_badge(ui, hks[HK_FLY_UP], HK_FLY_UP, &mut self.binding_hotkey);
-                ui.add_space(8.0);
-                ui.label(RichText::new("向下飞行").size(14.5).color(DIM));
-                hotkey_badge(ui, hks[HK_FLY_DOWN], HK_FLY_DOWN, &mut self.binding_hotkey);
-                ui.add_space(12.0);
-                ui.label(RichText::new("升降速度").size(14.5).color(DIM));
-                ui.add(egui::DragValue::new(&mut s.fly_speed).range(2.0..=50.0).speed(0.5).suffix(" m/s"));
-                if let Some(y) = s.fly_y {
-                    ui.add_space(10.0);
-                    ui.label(RichText::new(format!("● 高度 Y {y:.1}")).size(14.5).color(GOOD).monospace());
-                }
-            });
-            if let Some(cd) = s.revive_countdown {
-                ui.label(RichText::new(format!("● 倒地中：{cd:.1} 秒后自动复活…")).size(18.0).strong().color(ORCHID));
-            }
-            if let Some((c, m)) = s.game.as_ref().and_then(|g| g.hp()) {
-                let fp_st = s.game.as_ref().and_then(|g| g.fp_st());
-                let stat = match fp_st {
-                    Some((f, fm, st, sm)) => format!("生命 {c}/{m}　·　专注 {f}/{fm}　·　精力 {st}/{sm}"),
-                    None => format!("生命 {c}/{m}"),
-                };
-                ui.add_space(2.0);
-                ui.label(RichText::new(stat).size(15.5).color(GOOD).monospace());
-            }
-            drop(s);
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("点击滑钮开关，点击右侧徽章自定义热键（Delete 清除）").color(MUTED).small());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if chamfer_btn(ui, "恢复默认热键", false, Vec2::new(118.0, 28.0)).clicked() { reset_hk = true; }
-                });
-            });
-            ui.add_space(4.0);
-            let (r, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
-            ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(1.0, line_color(38)));
-            ui.add_space(6.0);
-            let before = self.remember;
-            toggle(ui, &mut self.remember, "记住上次状态", "开启后自动保存开关、倍率与弹刀参数，下次打开自动恢复（热键与物品收藏始终保存）", "自动");
-            if self.remember != before {
-                let msg = if self.remember { "已开启「记住上次状态」（将保存在 Jimi_killer.json）" } else { "已关闭「记住上次状态」（自定义热键与收藏仍保留）" };
-                self.sh.lock().unwrap().log(msg);
-            }
-        });
-        if reset_hk {
-            self.binding_hotkey = None;
-            let mut s = self.sh.lock().unwrap();
-            s.hotkeys = DEFAULT_HOTKEYS;
-            s.hotkey_paused = false;
-            s.dirty = true;
-            s.log("已恢复全部默认热键");
-        }
-        ui.add_space(10.0);
-        let mut want_level: Option<i32> = None;
-        card_tagged(ui, "02 · LEVEL", "快捷升级 / 等级设置", |ui| {
-            let cur_lv = self.with_game(|g| Ok(g.level())).ok().flatten();
-            ui.horizontal(|ui| {
-                ui.add_sized([120.0, 30.0], egui::Label::new(RichText::new("当前等级").color(DIM)));
-                let lv_txt = cur_lv.map_or("-".into(), |v| format!("Lv. {v}"));
-                ui.label(RichText::new(lv_txt).size(20.0).strong().color(ORCHID).monospace());
-                ui.add_space(14.0);
-                if chamfer_btn(ui, "-1 级", false, Vec2::new(66.0, 30.0)).clicked() {
-                    if let Some(c) = cur_lv { want_level = Some((c - 1).clamp(1, 15)); }
-                }
-                if chamfer_btn(ui, "+1 级", true, Vec2::new(66.0, 30.0)).clicked() {
-                    if let Some(c) = cur_lv { want_level = Some((c + 1).clamp(1, 15)); }
-                }
-                ui.add_space(8.0);
-                for preset in [5, 10, 12, 15] {
-                    let lbl = if preset == 15 { "Lv.15 满级".to_string() } else { format!("Lv.{preset}") };
-                    if chamfer_btn(ui, &lbl, preset == 15, Vec2::new(62.0, 30.0)).clicked() {
-                        want_level = Some(preset);
-                    }
-                }
-            });
-            ui.horizontal(|ui| {
-                ui.add_sized([120.0, 30.0], egui::Label::new(RichText::new("指定等级").color(DIM)));
-                ui.add(egui::DragValue::new(&mut self.level_input).range(1..=15).prefix("Lv. "));
-                if chamfer_btn(ui, "设为该等级", false, Vec2::new(106.0, 30.0)).clicked() {
-                    want_level = Some(self.level_input);
-                }
-            });
-            ui.label(RichText::new("调用游戏原生升级重算函数，同步刷新八维属性、血/蓝/精上限与装备补正并回满状态（1–15 级）。").color(MUTED).small());
-        });
-        if let Some(lv) = want_level {
-            self.level_input = lv;
-            let r = self.with_game(|g| g.set_level(lv));
-            sound::play(r.is_ok());
-            self.report(r, |v| format!("等级已设为 Lv.{v}（属性与血蓝精上限已同步更新）"));
-        }
-        ui.add_space(10.0);
-        let mut do_clear = false;
-        card_tagged(ui, "03 · EXPEDITION", "局内快捷操作", |ui| {
-            let (mode, clear_vk) = {
-                let s = self.sh.lock().unwrap();
-                (s.game.as_ref().and_then(|g| g.game_mode()), s.hotkeys[HK_CLEAR])
-            };
-            ui.horizontal(|ui| {
-                if chamfer_btn(ui, "◆ 局内一键通关", true, Vec2::new(196.0, 38.0)).clicked() { do_clear = true; }
-                ui.add_space(12.0);
-                match mode {
-                    Some(2) => { ui.label(RichText::new("● 当前：出击局内（可触发）").size(16.0).color(GOOD).strong()); }
-                    Some(1) => { ui.label(RichText::new("○ 当前：圆桌厅堂（进局后可用）").size(16.0).color(DIM)); }
-                    Some(m) => { ui.label(RichText::new(format!("○ 当前：非出击模式 ({m})")).size(16.0).color(DIM)); }
-                    None => { ui.label(RichText::new("○ 未连接游戏").size(16.0).color(MUTED)); }
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    hotkey_badge(ui, clear_vk, HK_CLEAR, &mut self.binding_hotkey);
-                });
-            });
-            ui.label(RichText::new("在出击第 1 / 2 / 3 天局内直接标记黑夜王讨伐并进入胜利结算界面（发放暗痕 / 遗物并返回圆桌厅堂）；圆桌厅堂自动保护防误触。").color(MUTED).small());
-        });
-        if do_clear {
-            let r = self.with_game(|g| g.instant_clear());
-            sound::play(r.is_ok());
-            self.report(r, |m| m);
-        }
-        ui.add_space(10.0);
-        card_tagged(ui, "04 · MULTIPLIER", "攻击 / 防御 / 卢恩倍率", |ui| {
-            ui.horizontal(|ui| {
-                ui.add_sized([135.0, 30.0], egui::Label::new(RichText::new("攻击倍率  ×").color(DIM)));
-                ui.add(egui::DragValue::new(&mut self.atk_mul).range(0.1..=100.0).speed(0.1));
-                if chamfer_btn(ui, "应用", true, Vec2::new(68.0, 30.0)).clicked() {
-                    let m = self.atk_mul;
-                    let r = self.with_game(|g| g.atk_scale("pc", "AtkParam_Pc", m, true));
-                    if r.is_ok() { self.atk_on = true; sound::play(true); }
-                    self.report(r, |n| format!("攻击倍率 ×{m} 已应用（{n} 行）"));
-                }
-                if chamfer_btn(ui, "还原", false, Vec2::new(68.0, 30.0)).clicked() { let _ = self.with_game(|g| { g.atk_restore("pc"); Ok(()) }); self.atk_on = false; sound::play(false); self.sh.lock().unwrap().log("攻击倍率已还原"); }
-                if self.atk_on { ui.label(RichText::new("● 已生效").size(15.5).color(GOOD)); }
-            });
-            ui.horizontal(|ui| {
-                ui.add_sized([135.0, 30.0], egui::Label::new(RichText::new("防御倍率  ÷").color(DIM)));
-                ui.add(egui::DragValue::new(&mut self.def_mul).range(0.1..=100.0).speed(0.1));
-                if chamfer_btn(ui, "应用", true, Vec2::new(68.0, 30.0)).clicked() {
-                    let m = self.def_mul;
-                    let r = self.with_game(|g| g.atk_scale("npc", "AtkParam_Npc", 1.0 / m, false));
-                    if r.is_ok() { self.def_on = true; sound::play(true); }
-                    self.report(r, |n| format!("防御倍率 ÷{m} 已应用（{n} 行）"));
-                }
-                if chamfer_btn(ui, "还原", false, Vec2::new(68.0, 30.0)).clicked() { let _ = self.with_game(|g| { g.atk_restore("npc"); Ok(()) }); self.def_on = false; sound::play(false); self.sh.lock().unwrap().log("防御倍率已还原"); }
-                if self.def_on { ui.label(RichText::new("● 已生效").size(15.5).color(GOOD)); }
-            });
-            ui.horizontal(|ui| {
-                ui.add_sized([135.0, 30.0], egui::Label::new(RichText::new("卢恩倍率  ×").color(DIM)));
-                ui.add(egui::DragValue::new(&mut self.rune_mul).range(0.1..=100.0).speed(0.1));
-                if chamfer_btn(ui, "应用", true, Vec2::new(68.0, 30.0)).clicked() {
-                    let m = self.rune_mul;
-                    let r = self.with_game(|g| g.set_rune_mul(true, m));
-                    if r.is_ok() { self.rune_on = true; sound::play(true); }
-                    self.report(r, |_| format!("卢恩掉落倍率 ×{m} 已应用"));
-                }
-                if chamfer_btn(ui, "还原", false, Vec2::new(68.0, 30.0)).clicked() {
-                    let _ = self.with_game(|g| g.set_rune_mul(false, 1.0));
-                    self.rune_on = false;
-                    sound::play(false);
-                    self.sh.lock().unwrap().log("卢恩掉落倍率已还原");
-                }
-                if self.rune_on { ui.label(RichText::new("● 已生效").size(15.5).color(GOOD)); }
-            });
-            ui.label(RichText::new("攻击：你方伤害 ×N　·　防御：敌方伤害 ÷N　·　卢恩：击杀/掉落获取卢恩 ×N（不影响消费与手动加卢恩，关闭自动还原）").color(MUTED).small());
-        });
-        ui.add_space(10.0);
-        card_tagged(ui, "05 · CURRENCY", "卢恩 / 暗痕 / 君王印记", |ui| {
-            let cur = self.with_game(|g| Ok(g.runes())).ok().flatten();
-            ui.horizontal(|ui| {
-                ui.add_sized([135.0, 30.0], egui::Label::new(RichText::new("当前卢恩").color(DIM)));
-                ui.label(RichText::new(cur.map_or("-".into(), |v| v.to_string())).size(20.0).strong().color(ORCHID).monospace());
-                ui.add_space(16.0);
-                ui.add(egui::DragValue::new(&mut self.runes_input).range(0..=99_999_999));
-                if chamfer_btn(ui, "设为该值", false, Vec2::new(92.0, 30.0)).clicked() {
-                    let v = self.runes_input;
-                    let r = self.with_game(|g| if g.set_runes(v) { Ok(()) } else { Err("写入失败（还没进入游戏？）".into()) });
-                    self.report(r, |_| format!("卢恩设为 {v}"));
-                }
-            });
-            for (i, name) in ["卢恩", "暗痕", "君王印记"].iter().enumerate() {
-                ui.horizontal(|ui| {
-                    ui.add_sized([135.0, 30.0], egui::Label::new(RichText::new(format!("增加{name}")).color(DIM)));
-                    ui.add(egui::DragValue::new(&mut self.add_amount[i]).range(-9_999_999..=9_999_999));
-                    if chamfer_btn(ui, "增加", false, Vec2::new(72.0, 30.0)).clicked() {
-                        let a = self.add_amount[i];
-                        let r = self.with_game(|g| g.add_currency(i, a));
-                        self.report(r, |_| format!("{name} +{a}"));
-                    }
-                });
-            }
-        });
-    }
-
-    fn ui_item(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            for (c, n) in [(ItemCat::Weapon, "武 器"), (ItemCat::Talisman, "护 符"), (ItemCat::Goods, "道具 / 消耗品")] {
-                let on = self.cat == c;
-                if chamfer_btn(ui, n, on, Vec2::new(136.0, 36.0)).clicked() { self.cat = c; }
-            }
-        });
-        ui.add_space(6.0);
-        let mut fav_log: Option<String> = None;
-        let chosen: Option<(i64, String)> = match self.cat {
-            ItemCat::Weapon => browser(ui, "w", &self.lists.weapons, &self.lists.weapon_cats, &mut self.wb, &mut self.favorites, &mut self.fav_ver, &mut fav_log, "武器类型", "把", "搜索武器名 / ID，例如 黑刀、火焰"),
-            ItemCat::Talisman => browser(ui, "t", &self.lists.talismans, &self.lists.talisman_cats, &mut self.tb, &mut self.favorites, &mut self.fav_ver, &mut fav_log, "护符分类", "个", "搜索护符名 / ID"),
-            ItemCat::Goods => browser(ui, "g", &self.lists.goods, &self.lists.goods_cats, &mut self.gb, &mut self.favorites, &mut self.fav_ver, &mut fav_log, "道具分类", "个", "搜索道具名 / ID"),
-        };
-        if let Some(m) = fav_log { self.sh.lock().unwrap().log(m); }
-        ui.add_space(10.0);
-        card_tagged(ui, "INJECT", "物品属性与注入", |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("已选：").color(DIM));
-                match &chosen {
-                    Some((id, n)) => {
-                        ui.label(RichText::new(n).size(21.0).strong().color(ORCHID));
-                        ui.label(RichText::new(format!("ID {id:08X}")).color(MUTED).monospace());
-                        ui.add_space(10.0);
-                        let starred = self.favorites.contains(id);
-                        let lbl = if starred { "★ 已收藏" } else { "☆ 收藏" };
-                        if chamfer_btn(ui, lbl, starred, Vec2::new(92.0, 30.0)).clicked() {
-                            if starred {
-                                self.favorites.remove(id);
-                                self.sh.lock().unwrap().log(format!("☆ 已取消收藏：{n}"));
-                            } else {
-                                self.favorites.insert(*id);
-                                self.sh.lock().unwrap().log(format!("★ 已收藏：{n}"));
-                            }
-                            self.fav_ver = self.fav_ver.wrapping_add(1);
-                        }
-                    }
-                    None => { ui.label(RichText::new("（在上面点选一项）").color(MUTED)); }
-                }
-            });
-            if self.cat == ItemCat::Weapon {
-                ui.horizontal(|ui| {
-                    ui.add_sized([150.0, 32.0], egui::Label::new(RichText::new("强化等级").color(DIM)));
-                    egui::ComboBox::from_id_salt("tier").width(180.0).selected_text(self.lists.weapon_tiers.get(self.tier).map(|t| t.1.clone()).unwrap_or_default())
-                        .show_ui(ui, |ui| { for (i, t) in self.lists.weapon_tiers.iter().enumerate() { ui.selectable_value(&mut self.tier, i, &t.1); } });
-                    ui.add_space(20.0);
-                    ui.label(RichText::new("词条等级").color(DIM));
-                    egui::ComboBox::from_id_salt("etier").width(90.0).selected_text(format!("+{}", self.eff_tier))
-                        .show_ui(ui, |ui| { for i in 0..3 { ui.selectable_value(&mut self.eff_tier, i, format!("+{i}")); } });
-                });
-                for k in 0..3 { combo(ui, &format!("eff{k}"), &format!("武器词条 {}", k + 1), &self.lists.weapon_effects, &mut self.eff[k], 420.0); }
-                combo(ui, "art", "战技", &self.lists.weapon_arts, &mut self.art, 420.0);
-                combo(ui, "mag0", "法术 1", &self.lists.magic_skills, &mut self.mag[0], 420.0);
-                combo(ui, "mag1", "法术 2", &self.lists.magic_skills, &mut self.mag[1], 420.0);
-                ui.label(RichText::new("法术只对法杖 / 圣印记生效").color(MUTED).small());
-            }
-            if self.cat == ItemCat::Goods {
-                ui.horizontal(|ui| { ui.add_sized([150.0, 32.0], egui::Label::new(RichText::new("数量").color(DIM))); ui.add(egui::DragValue::new(&mut self.qty).range(1..=8)); });
-            }
-            ui.add_space(8.0);
-            if chamfer_btn(ui, "注入到背包 / 装备栏", true, Vec2::new(220.0, 40.0)).clicked() {
-                if let Some((id, name)) = chosen.clone() { self.do_inject(id, name); }
-                else { self.sh.lock().unwrap().log("请先选择要注入的物品"); }
-            }
-            ui.label(RichText::new("武器放进空的武器栏（没有空位就替换右手第 2 把）；护符放进护符栏；道具进背包（最多 8 个）。").color(MUTED).small());
-        });
-    }
-
-    fn do_inject(&mut self, id: i64, name: String) {
-        let g = |l: &List, p: &Picker| l.get(p.sel).map_or(-1, |e| e.0 as i32);
-        let w = self.cat == ItemCat::Weapon;
-        let req = ItemReq {
-            id,
-            upgrade: if w { self.lists.weapon_tiers.get(self.tier).map_or(0, |t| t.0 as u32) } else { 0 },
-            effects: if w { [g(&self.lists.weapon_effects, &self.eff[0]), g(&self.lists.weapon_effects, &self.eff[1]), g(&self.lists.weapon_effects, &self.eff[2])] } else { [-1; 3] },
-            effect_tier: self.eff_tier,
-            art: if w { g(&self.lists.weapon_arts, &self.art) } else { -1 },
-            magic1: if w { g(&self.lists.magic_skills, &self.mag[0]) } else { -1 },
-            magic2: if w { g(&self.lists.magic_skills, &self.mag[1]) } else { -1 },
-            qty: self.qty, slot: AUTO_SLOT,
-        };
-        let r = self.with_game(|g| g.inject_item(&req));
-        self.report(r, |m| format!("{name}：{m}"));
-    }
-
-    fn ui_relic(&mut self, ui: &mut egui::Ui) {
-        let picked = relic_browser(ui, &self.lists.relics, &mut self.rb);
-        ui.add_space(10.0);
-        card_tagged(ui, "RELIC INJECT", "词条与注入", |ui| {
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("已选遗物：").color(DIM));
-                match picked {
-                    Some(i) => {
-                        let r = &self.lists.relics[i];
-                        let (t, c) = RELIC_COLORS.get(r.color as usize).copied().unwrap_or(("?", DIM));
-                        ui.label(RichText::new("●").size(20.0).color(c));
-                        ui.label(RichText::new(&r.name).size(20.5).strong().color(ORCHID));
-                        ui.label(RichText::new(format!("{t}色 · {} · ID {}", if r.deep { "深夜" } else { "普通" }, r.id)).color(MUTED));
-                    }
-                    None => { ui.label(RichText::new("（在上面点选一个遗物）").color(MUTED)); }
-                }
-            });
-            ui.label(RichText::new("选遗物种类和最多 3 条词条（负面词条给深夜遗物用），注入后去背包 / 遗物仪式查看。").color(MUTED).small());
-            ui.add_space(4.0);
-            for k in 0..3 {
-                combo(ui, &format!("ra{k}"), &format!("词条 {}", k + 1), &self.lists.relic_effects, &mut self.rattr[k], 520.0);
-                combo(ui, &format!("rd{k}"), &format!("　└ 负面 {}", k + 1), &self.lists.relic_debuffs, &mut self.rdeb[k], 520.0);
-            }
-            ui.add_space(8.0);
-            if chamfer_btn(ui, "注入遗物", true, Vec2::new(190.0, 40.0)).clicked() {
-                let id = |l: &List, p: &Picker| l.get(p.sel).map_or(-1, |e| e.0 as i32);
-                let relic = picked.map_or(-1, |i| self.lists.relics[i].id as i32);
-                let attrs = [id(&self.lists.relic_effects, &self.rattr[0]), id(&self.lists.relic_effects, &self.rattr[1]), id(&self.lists.relic_effects, &self.rattr[2])];
-                let deb = [id(&self.lists.relic_debuffs, &self.rdeb[0]), id(&self.lists.relic_debuffs, &self.rdeb[1]), id(&self.lists.relic_debuffs, &self.rdeb[2])];
-                let r = self.with_game(|g| g.inject_relic(relic, attrs, deb));
-                self.report(r, |m| m);
-            }
-            ui.label(RichText::new("离线专用：带非法词条的遗物不要带去正版联机。改之前建议备份 %APPDATA%\\Nightreign。").color(BAD).small());
-        });
-    }
-
-    fn ui_exec(&mut self, ui: &mut egui::Ui) {
-        let mut s = self.sh.lock().unwrap();
-        let deflect_vk = s.hotkeys[HK_DEFLECT];
-        card_tagged(ui, "HITBOX PARRY", "自动格挡（Hitbox 受击直触 · 不占按键）", |ui| {
-            toggle_hk(ui, &mut s.deflect, "自动格挡 / 弹刀", "攻击碰到玩家 Hitbox 时直接触发格挡动作与完美弹刀效果", deflect_vk, HK_DEFLECT, &mut self.binding_hotkey);
-            ui.add_space(4.0);
-            toggle(ui, &mut s.dcfg.deflect_unblockable, "强行弹反不可格挡攻击", "连带弹反标记为不可防御的招式（掉落 / 毒出血等非攻击伤害始终自动跳过）", "可选");
-            ui.add_space(6.0);
-            for line in [
-                "• 不模拟任何键盘/鼠标按键，不占用右键或任何热键，后台窗口也能生效。",
-                "• 360° 全方向受击直触：0 掉血、0 精力消耗（不破防）、自动触发火花 / 金属弹刀音效 / 敌人架势伤害与弹反遗物效果。",
-                "• 执行者拔出诅咒刀时直接触发金光完美弹刀并正常充能；其它角色/武器触发对应格挡动作与防御反击窗口。",
-                "• 关闭开关或退出修改器时自动还原游戏原始指令。",
-            ] {
-                ui.label(RichText::new(line).size(15.5).color(DIM));
-            }
-        });
-        ui.add_space(10.0);
-        let i = s.dinfo.clone();
-        card_tagged(ui, "STATUS", "运行状态", |ui| {
-            if i.hooked {
-                ui.label(RichText::new("● 受击判定 Hook 已生效（攻击命中 Hitbox 即刻触发格挡）").size(18.5).strong().color(GOOD));
-            } else {
-                ui.label(RichText::new("○ 未开启（游戏代码处于原始状态）").size(18.5).color(MUTED));
-            }
-            if let Some(err) = &i.last_err {
-                ui.label(RichText::new(format!("上次错误：{err}")).color(BAD));
-            }
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(format!("已触发自动格挡次数：{}", i.count)).size(19.0).strong().color(ORCHID));
-                ui.add_space(16.0);
-                if chamfer_btn(ui, "清零", false, Vec2::new(68.0, 28.0)).clicked() {
-                    if let Some(g) = s.game.as_ref() { g.reset_deflect_count(); }
-                    s.dinfo.count = 0;
-                }
-            });
-        });
-    }
-
-    fn summon(&mut self, npc: i32, think: i32, name: String) {
-        let mut s = self.sh.lock().unwrap();
-        if s.pending_spawn.is_some() { s.log("上一个召唤还在加载中，请稍等"); return; }
-        let r = match s.game.as_mut() {
-            None => Err("未连接游戏".to_string()),
-            Some(g) => match g.player().and_then(|p| g.chr_pos(p)) {
-                None => Err("读不到玩家位置（先进入游戏）".into()),
-                Some(p) => g.request_spawn(npc, think, [p[0] + 2.0, p[1] + 0.5, p[2] + 2.0]),
-            },
-        };
-        match r {
-            Ok(()) => {
-                s.pending_spawn = Some((npc, name.clone(), Instant::now()));
-                s.log(format!("正在召唤「{name}」（c{:04} · NpcParam {npc}），首次加载模型可能要几秒…", npc / 10000));
-            }
-            Err(e) => s.log(format!("召唤失败：{e}")),
-        }
-    }
-
-    fn ui_summon(&mut self, ui: &mut egui::Ui) {
-        let pending = self.sh.lock().unwrap().pending_spawn.as_ref().map(|p| p.1.clone());
-        card_tagged(ui, "SUMMON", "召唤 BOSS 助战", |ui| {
-            ui.horizontal(|ui| {
-                for (i, g) in BOSS_GROUPS.iter().enumerate() {
-                    let n = self.lists.bosses.iter().filter(|b| b.group == *g).count();
-                    if chip(ui, self.boss_group == i, &format!("{g} ({n})"), None) { self.boss_group = i; }
-                }
-                ui.add_space(12.0);
-                ui.add(egui::TextEdit::singleline(&mut self.boss_filter).hint_text("搜索名字 / 编号").desired_width(200.0));
-            });
-            ui.add_space(4.0);
-            let f = self.boss_filter.trim().to_lowercase();
-            let shown: Vec<usize> = (0..self.lists.bosses.len()).filter(|&i| {
-                let b = &self.lists.bosses[i];
-                if f.is_empty() { b.group == BOSS_GROUPS[self.boss_group] }
-                else { b.name.to_lowercase().contains(&f) || b.npc.to_string().contains(&f) || format!("c{:04}", b.npc / 10000).contains(&f) }
-            }).collect();
-            let total_w = ui.available_width();
-            ui.horizontal_top(|ui| {
-                egui::Frame::new().fill(Color32::from_rgba_premultiplied(6, 3, 14, 160)).corner_radius(8).inner_margin(8).show(ui, |ui| { ui.vertical(|ui| {
-                    ui.set_width(total_w * 0.58);
-                    egui::ScrollArea::vertical().id_salt("bosses").max_height(300.0).auto_shrink([false, true]).show_rows(ui, 34.0, shown.len(), |ui, range| {
-                        for k in range {
-                            let i = shown[k];
-                            let b = &self.lists.bosses[i];
-                            ui.horizontal(|ui| {
-                                if ui.selectable_label(self.boss_sel == Some(i), RichText::new(&b.name).size(20.0)).clicked() { self.boss_sel = Some(i); }
-                                ui.label(RichText::new(format!("c{:04} · HP {}", b.npc / 10000, b.hp)).color(DIM).small());
-                            });
-                        }
-                    });
-                }); });
-                ui.add_space(14.0);
-                ui.vertical(|ui| {
-                    ui.set_width(ui.available_width());
-                    if let Some(b) = self.boss_sel.and_then(|i| self.lists.bosses.get(i)) {
-                        ui.label(RichText::new(&b.name).size(24.0).strong().color(ORCHID));
-                        ui.label(RichText::new(format!("{} · 模型 c{:04}", b.group, b.npc / 10000)).color(DIM));
-                        ui.label(RichText::new(format!("NpcParam {} · 思考 {}", b.npc, b.think)).color(DIM));
-                        ui.add_space(8.0);
-                        let (npc, think, name) = (b.npc, b.think, b.name.clone());
-                        let label = if pending.is_some() { "加载中…" } else { "召唤到身边" };
-                        if chamfer_btn(ui, label, true, Vec2::new(200.0, 44.0)).clicked() && pending.is_none() {
-                            self.summon(npc, think, name);
-                        }
-                    } else {
-                        ui.label(RichText::new("← 先在左边选一个 BOSS").size(18.0).color(MUTED));
-                    }
-                    ui.add_space(14.0);
-                    ui.label(RichText::new("按编号召唤").color(DIM));
-                    ui.horizontal(|ui| {
-                        ui.label("NpcParam");
-                        ui.add_sized([150.0, 30.0], egui::DragValue::new(&mut self.custom_npc).range(0..=999_999_999).speed(0));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("思考 ID");
-                        ui.add_sized([150.0, 30.0], egui::DragValue::new(&mut self.custom_think).range(0..=999_999_999).speed(0));
-                        ui.label(RichText::new("0 = 同上").color(MUTED).small());
-                    });
-                    if chamfer_btn(ui, "按编号召唤", false, Vec2::new(140.0, 34.0)).clicked() && pending.is_none() && self.custom_npc >= 10000 {
-                        let (npc, think) = (self.custom_npc, if self.custom_think > 0 { self.custom_think } else { self.custom_npc });
-                        let name = self.lists.npc_name(npc);
-                        self.summon(npc, think, name);
-                    }
-                });
-            });
-        });
-        ui.add_space(10.0);
-        let mut s = self.sh.lock().unwrap();
-        card_tagged(ui, "ALLIES", "队友设置与列表", |ui| {
-            toggle(ui, &mut s.ally_god, "队友无敌", "召唤 / 策反来的队友不会受到伤害", "推荐");
-            toggle(ui, &mut s.ally_follow, "跟随我", "离得太远时自动把队友传送到身边", "推荐");
-            if s.ally_follow {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("跟随距离").color(DIM));
-                    ui.add(egui::Slider::new(&mut s.follow_dist, 8.0..=80.0).suffix(" 米"));
-                });
-            }
-            ui.add_space(6.0);
-            if s.allies.is_empty() {
-                ui.label(RichText::new("还没有队友。召唤 BOSS 或在下面策反附近的敌人。").color(MUTED));
-            }
-            let mut dismiss: Option<usize> = None;
-            let mut pull: Option<usize> = None;
-            let allies = s.allies.clone();
-            for (i, a) in allies.iter().enumerate() {
-                let (hp, max) = s.game.as_ref().map_or((0, 0), |g| (g.chr_hp(a.chr).unwrap_or(0), g.chr_max_hp(a.chr).unwrap_or(0)));
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(format!("{} {}", if a.spawned { "✦" } else { "⇄" }, a.name)).size(19.0).color(GOOD));
-                    ui.label(RichText::new(format!("c{:04} · HP {hp}/{max}", a.npc / 10000)).color(DIM));
-                    if chamfer_btn(ui, "拉过来", false, Vec2::new(76.0, 28.0)).clicked() { pull = Some(i); }
-                    if chamfer_btn(ui, if a.spawned { "解散（消失）" } else { "解散（恢复敌对）" }, false, Vec2::new(140.0, 28.0)).clicked() { dismiss = Some(i); }
-                });
-            }
-            if !allies.is_empty() && chamfer_btn(ui, "全部解散", false, Vec2::new(110.0, 30.0)).clicked() {
-                let all = std::mem::take(&mut s.allies);
-                if let Some(g) = s.game.as_mut() { for a in &all { g.dismiss(a); } }
-                s.log(format!("已解散全部 {} 个队友", all.len()));
-            }
-            if let Some(i) = pull { if let Some(g) = s.game.as_ref() { g.bring_to_player(allies[i].chr); } }
-            if let Some(i) = dismiss {
-                let a = s.allies.remove(i);
-                if let Some(g) = s.game.as_mut() { g.dismiss(&a); }
-                s.log(format!("已解散「{}」", a.name));
-            }
-        });
-        ui.add_space(10.0);
-        card_tagged(ui, "RECRUIT", "策反附近的敌人 / BOSS", |ui| {
-            ui.label(RichText::new("把 80 米内的敌人改成我方阵营，它会帮你打其他敌人（按距离排序）。").size(15.5).color(DIM));
-            let near = s.nearby.clone();
-            if near.is_empty() {
-                ui.label(RichText::new(if s.game.is_some() { "附近没有可策反的敌人" } else { "未连接游戏" }).color(MUTED));
-            }
-            let mut pick: Option<Near> = None;
-            for n in &near {
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new(self.lists.npc_name(n.npc)).size(19.0).color(TEXT));
-                    ui.label(RichText::new(format!("{:.0} 米 · HP {}/{}", n.dist, n.hp, n.max_hp)).color(DIM));
-                    if chamfer_btn(ui, "策反", true, Vec2::new(70.0, 28.0)).clicked() { pick = Some(n.clone()); }
-                });
-            }
-            if let Some(n) = pick {
-                let name = self.lists.npc_name(n.npc);
-                let r = match s.game.as_mut() { Some(g) => g.recruit(n.chr, name.clone(), false), None => Err("未连接游戏".into()) };
-                match r {
-                    Ok(a) => { s.allies.push(a); s.log(format!("已策反「{name}」")); }
-                    Err(e) => s.log(format!("策反「{name}」失败：{e}")),
-                }
-            }
-        });
-    }
-
-    fn ui_about(&mut self, ui: &mut egui::Ui) {
-        card_tagged(ui, "CODEX", "使用说明", |ui| {
-            for t in [
-                "1. 先用 HajimiMod 启动游戏，进圆桌厅后打开本程序（或点右上角「重新连接」）。",
-                "2. 物品列表包含 HajimiMod（NRCombo 2.8.1）新增的武器、护符、道具、遗物和遗物词条；不开 MOD 时这些无效。",
-                "3. 热键：支持点击右侧按键徽章自定义任意键盘/组合键/鼠标侧键（Esc 取消，Delete 清除），默认 F1 锁血、F2 无敌、F4 自动格挡、F5 锁蓝、F6 锁绿、F7 无限大招/技艺、F8 倒地三秒复活、F9 无限道具、F10 免疫异常、Alt+6 飞行模式、Alt+7 向上飞行、Alt+8 向下飞行（数字键兼容主键盘与小键盘）。",
-                "4. 新增快捷升级（1–15 级原生属性重算）、卢恩掉落倍率、死亡不掉卢恩（细枝破露滴原生露滴与图标）、局内一键通关与物品/装备收藏。",
-                "5. 自定义热键与物品收藏始终自动保存在 Jimi_killer.json；开启「记住上次状态」后还会保存开关、倍率与弹刀参数。关闭本程序会自动还原倍率、无敌、无限道具、细枝破露滴、复活状态、飞行与受击 Hook。",
-                "6. 召唤 BOSS：用游戏自带的调试生成器在身边生成所选 BOSS，并改成你的阵营帮你打怪；也可以把附近的敌人 / BOSS 直接策反。默认队友无敌、离太远自动传送到身边；解散时召唤的会消失，策反的会恢复敌对。",
-                "仅限离线游玩，不要用于正版联机。",
-            ] { ui.label(RichText::new(t).size(16.5).color(TEXT)); }
-        });
-        let s = self.sh.lock().unwrap();
-        if let Some(g) = s.game.as_ref() {
-            ui.add_space(10.0);
-            card_tagged(ui, "SIGNATURES", "特征码地址", |ui| {
-                ui.label(RichText::new(format!("模块基址 0x{:X}", g.p.base)).monospace().color(ORCHID));
-                let b = g.b;
-                for (n, v) in [("WorldChrMan", b.world_chr_man), ("GameDataMan", b.game_data_man), ("SoloParamRepository", b.solo_param), ("CSGaitem", b.cs_gaitem), ("MapItemMan", b.map_item_man), ("TlsDefaultCtx", b.tls_ctx), ("TlsMainObj", b.tls_main_obj), ("TlsIndex", b.tls_index), ("ItemInject", b.item_inject), ("Relic1", b.relic1), ("Relic2", b.relic2), ("Relic3", b.relic3), ("AddRunes", b.soul), ("AddMurk", b.murk), ("AddSigil", b.sigil), ("GuardCheck", b.guard_check), ("AddSpEffect", b.add_sp_effect), ("RemoveSpEffect", b.remove_sp_effect), ("EventFlag", b.event_flag), ("SetEventFlag", b.set_event_flag), ("GameFlowMan", b.game_flow_man), ("SetLevel", b.set_level), ("SyncLevel", b.sync_level), ("UpdateEquip", b.update_equip), ("SyncChrStats", b.sync_chr_stats), ("PhysicsWrite", b.phys_write)] {
-                    ui.label(RichText::new(format!("{n:<20} {}", if v == 0 { "未找到".to_string() } else { format!("nightreign.exe+{:X}", v - g.p.base) })).monospace().color(DIM));
-                }
-            });
-        }
-    }
-}
-
-fn item_row(
-    ui: &mut egui::Ui,
-    w: &Weapon,
-    selected: bool,
-    favs: &mut BTreeSet<i64>,
-    fav_ver: &mut u64,
-    fav_log: &mut Option<String>,
-) -> bool {
-    let mut picked = false;
-    ui.horizontal(|ui| {
-        let starred = favs.contains(&w.id);
-        let star = egui::Button::new(RichText::new(if starred { "★" } else { "☆" }).size(19.0).color(if starred { GOLD } else { DIM }))
-            .frame(false);
-        if ui.add(star).on_hover_text(if starred { "取消收藏" } else { "加入收藏" }).clicked() {
-            if starred {
-                favs.remove(&w.id);
-                *fav_log = Some(format!("☆ 已取消收藏：{}", w.name));
-            } else {
-                favs.insert(w.id);
-                *fav_log = Some(format!("★ 已收藏：{}", w.name));
-            }
-            *fav_ver = fav_ver.wrapping_add(1);
-        }
-        let txt = format!("{}{}", w.name, if w.is_mod { "  [MOD]" } else { "" });
-        if ui.selectable_label(selected, txt).clicked() {
-            picked = true;
-        }
-    });
-    picked
-}
-
-/// category list (left) → series (collapsible) → variants (right)
-#[allow(clippy::too_many_arguments)]
-fn browser(
-    ui: &mut egui::Ui,
-    salt: &str,
-    ws: &[Weapon],
-    cats: &[(String, usize)],
-    wb: &mut WeaponBrowser,
-    favs: &mut BTreeSet<i64>,
-    fav_ver: &mut u64,
-    fav_log: &mut Option<String>,
-    title: &str,
-    unit: &str,
-    hint: &str,
-) -> Option<(i64, String)> {
-    wb.refresh(ws, favs, *fav_ver);
-    let fav_cnt = ws.iter().filter(|w| favs.contains(&w.id)).count();
-    ui.horizontal_top(|ui| {
-        let left_bg = ui.painter().add(Shape::Noop);
-        let left_resp = egui::Frame::new().fill(Color32::TRANSPARENT).inner_margin(12).show(ui, |ui| { ui.vertical(|ui| {
-            ui.set_width(220.0);
-            ui.label(RichText::new(title).size(18.5).strong().color(ORCHID));
-            ui.add_space(4.0);
-            egui::ScrollArea::vertical().id_salt((salt, "cats")).max_height(410.0).show(ui, |ui| {
-                if ui.selectable_label(wb.cat.is_none(), format!("全部  ({})", ws.len())).clicked() { wb.cat = None; }
-                for (c, n) in cats {
-                    let on = wb.cat.as_deref() == Some(c.as_str());
-                    if ui.selectable_label(on, format!("{c}  ({n})")).clicked() { wb.cat = Some(c.clone()); }
-                }
-            });
-        }); });
-        ui.painter().set(left_bg, Shape::convex_polygon(
-            chamfer_tl_br(left_resp.response.rect, 11.0),
-            glass(202),
-            Stroke::new(1.0, line_color(56)),
-        ));
-
-        let right_bg = ui.painter().add(Shape::Noop);
-        let right_resp = egui::Frame::new().fill(Color32::TRANSPARENT).inner_margin(12).show(ui, |ui| { ui.vertical(|ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut wb.filter).hint_text(hint).desired_width(250.0));
-                ui.checkbox(&mut wb.mod_only, "只看 MOD 新增");
-                let prev_fav = wb.fav_only;
-                let fav_lbl = RichText::new(format!("★ 只看收藏 ({fav_cnt})")).color(if wb.fav_only || fav_cnt > 0 { GOLD } else { DIM });
-                ui.checkbox(&mut wb.fav_only, fav_lbl);
-                if wb.fav_only && !prev_fav {
-                    wb.cat = None;
-                }
-                let n: usize = wb.families.iter().map(|f| f.2.len()).sum();
-                ui.label(RichText::new(format!("{} 组 / {} {unit}", wb.families.len(), n)).size(15.0).color(MUTED));
-            });
-            egui::ScrollArea::vertical().id_salt((salt, "fams")).max_height(376.0).auto_shrink([false, true]).show(ui, |ui| {
-                if wb.fav_only && wb.families.is_empty() {
-                    ui.label(RichText::new("当前分类暂无收藏项，取消勾选后点击物品左侧 ☆ 即可收藏。").color(MUTED));
-                }
-                const MAX: usize = 300;
-                for (fam, name, members) in wb.families.iter().take(MAX) {
-                    let any_mod = members.iter().any(|&i| ws[i].is_mod);
-                    let any_fav = members.iter().any(|&i| favs.contains(&ws[i].id));
-                    if members.len() == 1 {
-                        let i = members[0];
-                        if item_row(ui, &ws[i], wb.sel == Some(i), favs, fav_ver, fav_log) {
-                            wb.sel = Some(i);
-                        }
-                    } else {
-                        let head = RichText::new(format!(
-                            "{}{name}   ·  {} 种{}",
-                            if any_fav { "★ " } else { "" },
-                            members.len(),
-                            if any_mod { "  [含 MOD]" } else { "" }
-                        )).color(if any_fav { GOLD } else { TEXT });
-                        egui::CollapsingHeader::new(head).id_salt((salt, *fam, ws[members[0]].cat.as_str())).show(ui, |ui| {
-                            for &i in members {
-                                if item_row(ui, &ws[i], wb.sel == Some(i), favs, fav_ver, fav_log) {
-                                    wb.sel = Some(i);
-                                }
-                            }
-                        });
-                    }
-                }
-                if wb.families.len() > MAX {
-                    ui.label(RichText::new(format!("……还有 {} 组，请在左边选分类或输入关键字", wb.families.len() - MAX)).color(MUTED));
-                }
-            });
-        }); });
-        ui.painter().set(right_bg, Shape::convex_polygon(
-            chamfer_tl_br(right_resp.response.rect, 11.0),
-            glass(202),
-            Stroke::new(1.0, line_color(56)),
-        ));
-    });
-    wb.sel.filter(|&i| i < ws.len()).map(|i| (ws[i].id, ws[i].name.clone()))
-}
-
-const RELIC_COLORS: [(&str, Color32); 5] = [
-    ("红", Color32::from_rgb(0xF0, 0x5A, 0x5A)), ("蓝", Color32::from_rgb(0x5A, 0x9C, 0xF5)),
-    ("黄", Color32::from_rgb(0xF2, 0xC2, 0x4E)), ("绿", Color32::from_rgb(0x6C, 0xD6, 0x84)),
-    ("白", Color32::from_rgb(0xEE, 0xEE, 0xEE)),
-];
-
-struct RelicBrowser { origin: u8, kind: u8, color: Option<u8>, filter: String, key: String, shown: Vec<usize>, sel: Option<usize> }
-impl RelicBrowser {
-    fn new() -> Self { Self { origin: 0, kind: 0, color: None, filter: String::new(), key: "\u{0}".into(), shown: vec![], sel: None } }
-    fn refresh(&mut self, rs: &[Relic]) {
-        let key = format!("{}{}{:?}\u{1}{}", self.origin, self.kind, self.color, self.filter);
-        if key == self.key { return; }
-        self.key = key;
-        let f = self.filter.trim().to_lowercase();
-        self.shown = (0..rs.len()).filter(|&i| {
-            let r = &rs[i];
-            (self.origin == 0 || (self.origin == 2) == r.is_mod)
-                && (self.kind == 0 || (self.kind == 2) == r.deep)
-                && self.color.map_or(true, |c| c == r.color)
-                && (f.is_empty() || r.name.to_lowercase().contains(&f) || r.id.to_string().contains(&f))
-        }).collect();
-    }
-}
-
-fn chip(ui: &mut egui::Ui, on: bool, text: &str, color: Option<Color32>) -> bool {
-    let font = FontId::proportional(16.5);
-    let col = color.unwrap_or(if on { Color32::WHITE } else { DIM });
-    let galley = ui.painter().layout_no_wrap(text.to_string(), font.clone(), col);
-    let size = Vec2::new((galley.size().x + 22.0).max(66.0), 32.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let hovered = resp.hovered();
-    let p = ui.painter();
-    let fill = if on {
-        Color32::from_rgba_premultiplied(76, 32, 126, 232)
-    } else if hovered {
-        Color32::from_rgba_premultiplied(36, 20, 62, 224)
-    } else {
-        glass(198)
-    };
-    let stroke = if on {
-        Stroke::new(1.4, ORCHID)
-    } else if hovered {
-        Stroke::new(1.1, ACCENT)
-    } else {
-        Stroke::new(1.0, line_color(48))
-    };
-    p.add(Shape::convex_polygon(chamfer_tl_br(rect, 6.0), fill, stroke));
-    p.galley(rect.center() - galley.size() * 0.5, galley, col);
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand).clicked()
-}
-
-fn relic_browser(ui: &mut egui::Ui, rs: &[Relic], rb: &mut RelicBrowser) -> Option<usize> {
-    rb.refresh(rs);
-    card_tagged(ui, "RELICS", "选择遗物", |ui| {
-        ui.horizontal(|ui| {
-            ui.add_sized([90.0, 34.0], egui::Label::new(RichText::new("来源").color(DIM)));
-            for (v, t) in [(0u8, "全部"), (1, "原版"), (2, "MOD")] { if chip(ui, rb.origin == v, t, None) { rb.origin = v; } }
-            ui.add_space(24.0);
-            ui.add_sized([90.0, 34.0], egui::Label::new(RichText::new("种类").color(DIM)));
-            for (v, t) in [(0u8, "全部"), (1, "普通"), (2, "深夜")] { if chip(ui, rb.kind == v, t, None) { rb.kind = v; } }
-        });
-        ui.horizontal(|ui| {
-            ui.add_sized([90.0, 34.0], egui::Label::new(RichText::new("颜色").color(DIM)));
-            if chip(ui, rb.color.is_none(), "全部", None) { rb.color = None; }
-            for (i, (t, c)) in RELIC_COLORS.iter().enumerate() {
-                if chip(ui, rb.color == Some(i as u8), &format!("● {t}"), Some(*c)) { rb.color = Some(i as u8); }
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.add_sized([90.0, 34.0], egui::Label::new(RichText::new("搜索").color(DIM)));
-            ui.add(egui::TextEdit::singleline(&mut rb.filter).hint_text("遗物名 / ID").desired_width(320.0));
-            ui.label(RichText::new(format!("{} 个", rb.shown.len())).color(DIM));
-        });
-        egui::Frame::new().fill(Color32::from_rgba_premultiplied(6, 3, 14, 160)).corner_radius(8).inner_margin(8).show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            egui::ScrollArea::vertical().id_salt("relics").max_height(320.0).auto_shrink([false, true]).show_rows(ui, 34.0, rb.shown.len(), |ui, range| {
-                for k in range {
-                    let i = rb.shown[k];
-                    let r = &rs[i];
-                    ui.horizontal(|ui| {
-                        let (t, c) = RELIC_COLORS.get(r.color as usize).copied().unwrap_or(("?", DIM));
-                        ui.label(RichText::new("●").size(22.0).color(c));
-                        if ui.selectable_label(rb.sel == Some(i), RichText::new(&r.name).size(21.0)).clicked() { rb.sel = Some(i); }
-                        ui.label(RichText::new(format!("{t}{}", if r.deep { " · 深夜" } else { " · 普通" })).color(DIM).small());
-                        if r.is_mod { ui.label(RichText::new("MOD").color(ORCHID).small().strong()); }
-                    });
-                }
-            });
-        });
-    });
-    rb.sel.filter(|&i| i < rs.len())
-}
-
 fn main() -> eframe::Result {
-    let mut vp = egui::ViewportBuilder::default().with_inner_size([1240.0, 860.0]).with_min_inner_size([1000.0, 700.0]).with_title("Jimi_killer");
+    let mut vp = egui::ViewportBuilder::default().with_inner_size([1280.0, 860.0]).with_min_inner_size([1060.0, 640.0]).with_title("Jimi_killer");
     if let Ok(img) = image::load_from_memory(include_bytes!("../data/icon64.png")) {
         let img = img.to_rgba8();
         let (w, h) = img.dimensions();
@@ -1744,6 +792,9 @@ fn main() -> eframe::Result {
     if let Ok(pos) = std::env::var("JIMI_TEST_POS") { // dev only: render off-screen
         let v: Vec<f32> = pos.split(',').filter_map(|x| x.parse().ok()).collect();
         if v.len() == 2 { vp = vp.with_position([v[0], v[1]]); }
+    }
+    if let Some(v) = std::env::var("JIMI_TEST_SIZE").ok().and_then(|v| { let (w, h) = v.split_once('x')?; Some([w.parse::<f32>().ok()?, h.parse::<f32>().ok()?]) }) {
+        vp = vp.with_inner_size(v); // dev only
     }
     let opts = eframe::NativeOptions { viewport: vp, ..Default::default() };
     eframe::run_native("Jimi_killer", opts, Box::new(|cc| Ok(Box::new(App::new(cc)))))

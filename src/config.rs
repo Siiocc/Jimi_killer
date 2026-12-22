@@ -53,7 +53,7 @@ impl Default for SavedState {
             atk_on: false,
             def_on: false,
             rune_on: false,
-            level_input: 15,
+            level_input: 30,
             fly_speed: 12.0,
             runes_input: 999_999,
             add_amount: [100_000, 100_000, 100],
@@ -147,7 +147,7 @@ impl SavedState {
         st.atk_on = b("atk_on", false);
         st.def_on = b("def_on", false);
         st.rune_on = b("rune_on", false);
-        st.level_input = i("level_input", 15).clamp(1, 15);
+        st.level_input = i("level_input", 30).clamp(1, 99);
         st.fly_speed = f("fly_speed", 12.0).clamp(2.0, 50.0);
         st.runes_input = i("runes_input", 999_999).clamp(0, 99_999_999);
         if let Some(arr) = v.get("add_amount").and_then(Value::as_array) {
